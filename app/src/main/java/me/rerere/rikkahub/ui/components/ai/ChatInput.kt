@@ -148,10 +148,8 @@ fun ChatInput(
     loading: Boolean,
     settings: Settings,
     hasFrontendCard: Boolean = false,
-    // WebView 工具条代理：外部请求打开某个原生菜单（"model"/"sear
     proxyMenu: String? = null,
     onProxyMenuHandled: () -> Unit = {},
-    // WebView 界面模式下工具条由页面复刻，原生这排按钮隐藏（输入框本体保留）
     hideToolbar: Boolean = false,
     // 会话视角下的助手和模型：会话开始后以会话上固定的配置为准
     assistant: Assistant,
@@ -411,8 +409,7 @@ fun ChatInput(
                         onShowHelp = { showHelpDialog = true },
                     )
 
-                    // WebView 界面模式下工具条由页面复刻，这里整排隐藏（输入框本体保留）
-                    if (!hideToolbar) {
+                            if (!hideToolbar) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -574,7 +571,7 @@ fun ChatInput(
                                 )
                             }
                         }
-                    }
+                            }
                 }
             }
 
@@ -1624,6 +1621,7 @@ private fun QuickMessageButton(
     state: ChatInputState,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    val hapticFeedback = LocalHapticFeedback.current
     IconButton(
         onClick = {
             expanded = !expanded
@@ -1636,13 +1634,22 @@ private fun QuickMessageButton(
                 .widthIn(min = 200.dp, max = 360.dp)
         ) {
             quickMessages.forEach { quickMessage ->
+                // 短按追加到输入框末尾，长按替换输入框内容
                 Surface(
-                    onClick = {
-                        state.appendText(quickMessage.content)
-                        expanded = false
-                    },
                     color = Color.Transparent,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .combinedClickable(
+                            onClick = {
+                                state.appendText(quickMessage.content)
+                                expanded = false
+                            },
+                            onLongClick = {
+                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                state.setMessageText(quickMessage.content)
+                                expanded = false
+                            },
+                        ),
                 ) {
                     Column(
                         modifier = Modifier.padding(8.dp)

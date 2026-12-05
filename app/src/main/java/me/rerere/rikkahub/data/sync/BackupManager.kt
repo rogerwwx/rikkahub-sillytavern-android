@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.sync
 
 import android.content.Context
 import android.util.Log
+import androidx.core.net.toUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -23,6 +24,7 @@ import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.AppDatabaseFactory
 import me.rerere.rikkahub.data.db.SQLiteConfiguration
 import me.rerere.rikkahub.data.files.FileFolders
+import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.files.MediaCreationFiles
 import me.rerere.rikkahub.data.memory.semantic.SemanticMemoryDatabase
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -170,7 +172,7 @@ class BackupManager(
                         DatabaseBackup.normalize(context, stagedDatabase)
                         // 显式升级 + 结构对齐：恢复不再依赖 Room 的迁移容器，
                         // 任意旧版本备份（v1 起）都能升到当前结构
-                        DatabaseBackup.upgradeToCurrent(context, stagedDatabase)
+                        DatabaseBackup.upgradeToCurrent(context, stagedDatabase, json)
                         val room = openStagedDatabase(context, stagedDatabase)
                         try {
                             DatabaseBackup.checkpoint(room.openHelper.writableDatabase)
@@ -184,8 +186,16 @@ class BackupManager(
 
                     val settingsFile = File(staging, "settings.json")
                     if (settingsFile.exists()) {
-                        val migrated = SettingsJsonMigrator.migrate(settingsFile.readText(Charsets.UTF_8))
-                        val settings = json.decodeFromString<Settings>(migrated)
+                        // 上游备份里的 TTS/ASR 提供商、消息部件可能本地没有对应类型，先丢掉读不懂
+                        // 的条目，否则整份 settings.json 反序列化失败
+                        val migrated = ForeignBackupCompat.sanitizeSettingsJson(
+                            SettingsJsonMigrator.migrate(settingsFile.readText(Charsets.UTF_8)),
+                            json,
+                        )
+                        val settings = remapAvatarFiles(
+                            json.decodeFromString<Settings>(migrated),
+                            File(payload, "files"),
+                        )
                         require(!settings.init) { "Backup contains uninitialized settings" }
                         // Persist the migrated value once, including generated IDs, for restart/retry consistency.
                         PendingRestore.writeDurably(
@@ -232,6 +242,25 @@ class BackupManager(
 
     private suspend fun checkSettingsUnchanged(expected: Settings) {
         check(settingsStore.awaitLoaded() == expected) { "Backup settings changed; retry the backup" }
+    }
+
+    /**
+     * 备份里的头像 url 记的是导出机器的绝对路径（旧包名），恢复后必然指不到文件。
+     * 这里按文件名重新指向当前 filesDir，找不到就退回程序化头像。
+     */
+    private fun remapAvatarFiles(settings: Settings, stagedFiles: File): Settings {
+        val stagedUpload = File(stagedFiles, FileFolders.UPLOAD)
+        fun remap(avatar: Avatar): Avatar {
+            if (avatar !is Avatar.Image) return avatar
+            val name = avatar.url.substringAfterLast('/').substringBefore('?')
+            if (name.isBlank()) return Avatar.Dummy
+            if (!File(stagedUpload, name).isFile) return Avatar.Dummy
+            return Avatar.Image(File(context.filesDir, "${FileFolders.UPLOAD}/$name").toUri().toString())
+        }
+        return settings.copy(
+            assistants = settings.assistants.map { it.copy(avatar = remap(it.avatar)) },
+            displaySetting = settings.displaySetting.copy(userAvatar = remap(settings.displaySetting.userAvatar)),
+        )
     }
 
     private fun isAttachment(name: String): Boolean {

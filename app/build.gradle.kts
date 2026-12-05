@@ -189,9 +189,9 @@ android {
         applicationId = "me.rerere.rikkahub.huadeng"
         minSdk = 26
         targetSdk = 37
-        // 跟随上游 3.1.1；versionCode 在本地线（238）上递增，保证覆盖安装
-        versionCode = 247
-        versionName = "3.1.2"
+        // 版本号在本地线（238）上递增，保证覆盖安装
+        versionCode = 253
+        versionName = "3.3.1"
 
         // 这里原先按签名口令算 HMAC 并与 native 的 HD_GUARD_EXPECTED_FACTOR 比对，
         // 不一致就中断构建。自改分支里它是纯粹的摩擦：口令来自 local.properties，
@@ -342,6 +342,13 @@ kotlin {
     }
 }
 
+configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configureEach {
+    resolutionStrategy.dependencySubstitution {
+        substitute(module("io.github.dokar3:quickjs-kt-android"))
+            .using(module("io.github.dokar3:quickjs-kt-jvm:${libs.versions.quickjs.kt.get()}"))
+    }
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
@@ -419,6 +426,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
 // QuickJS (JS 引擎执行; 原由 highlight 模块 api 传递, 上游重写 highlight 后需显式声明)
     implementation(libs.quickjs)
+    implementation(libs.quickjs.kt)
 
     // YAML front matter
     implementation(libs.snakeyaml)

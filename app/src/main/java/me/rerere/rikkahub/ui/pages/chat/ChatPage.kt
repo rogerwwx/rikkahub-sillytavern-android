@@ -51,7 +51,9 @@ import androidx.compose.material3.adaptive.currentWindowDpSize
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -94,6 +96,7 @@ import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.Telephone
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.transformers.visualTransforms
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.ai.core.MessageRole
 import kotlinx.serialization.json.JsonPrimitive
@@ -114,7 +117,17 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.messageForDisplay
 import me.rerere.rikkahub.data.model.reasoningText
+import me.rerere.rikkahub.data.model.FrontendCardMode
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.data.st.extensions.buildRuntimeExtensionsJson
+import me.rerere.rikkahub.data.st.extensions.listExtensions
+import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
+import me.rerere.rikkahub.data.st.runtime.buildCharacterJson
+import me.rerere.rikkahub.data.st.runtime.buildLorebookJson
+import me.rerere.rikkahub.data.st.runtime.buildTavernChatJson
+import me.rerere.rikkahub.data.st.runtime.buildTavernScriptsJson
+import me.rerere.rikkahub.data.st.runtime.buildWorldNamesJson
+import me.rerere.rikkahub.data.st.script.StSlashExecutor
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.VoiceCallService
@@ -123,6 +136,7 @@ import me.rerere.rikkahub.ui.components.ai.ChatInput
 import me.rerere.rikkahub.ui.components.message.ChatMessageActionsSheet
 import me.rerere.rikkahub.ui.components.message.ChatMessageCopySheet
 import me.rerere.rikkahub.ui.components.message.ContextSummaryEditor
+import me.rerere.rikkahub.ui.components.message.LanguageSelectionDialog
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
@@ -156,11 +170,6 @@ import org.koin.core.parameter.parametersOf
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.uuid.Uuid
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
-import me.rerere.rikkahub.ui.pages.assistant.detail.hasFrontendCardContent
-
-private val WEB_ACTIONS = setOf(
-    "copy", "delete", "regenerate", "translate", "favorite", "share", "edit", "reasoning_menu", "speak", "menu",
-)
 
 @Composable
 fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
@@ -189,6 +198,9 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         vm.updateDraftFolder(selectedFolderId)
     }
 
+    // 兼容模式下消息区由 WebView 消费滑动，抽屉手势必须让位
+    val webViewChat = remember(setting, conversation) { resolveFrontendCardMode(setting, conversation) }
+
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     // 玻璃/半透明材质下抽屉底色是半透明的，默认黑色 scrim 会从底下透出来毁掉玻璃感
     val drawerScrimColor =
@@ -196,8 +208,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         else DrawerDefaults.scrimColor
     val softwareKeyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    // 界面 WebView 化时消息区自成一个滚动网页，抽屉手势必须让位（见下面的 gesturesEnabled）
-    val webViewChat = remember(setting, conversation) { resolveFrontendCardMode(setting, conversation) }
 
     // Handle back press when drawer is open
     BackHandler(enabled = drawerState.isOpen) {
@@ -363,10 +373,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         else -> {
             ModalNavigationDrawer(
                 drawerState = drawerState,
-                // WebView 模式下消息区是一个整体滚动的网页：抽屉的边缘手势会把
-                // 纵向滑动判定成开抽屉，表现就是「列表滑不动」。抽屉仍可用顶栏按钮开。
-                gesturesEnabled = !webViewChat || drawerState.isOpen,
                 scrimColor = drawerScrimColor,
+                gesturesEnabled = !webViewChat || drawerState.isOpen,
                 drawerContent = {
                     ChatDrawerContent(
                         navController = navController,
@@ -396,29 +404,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                 )
             }
         }
-    }
-}
-
-/**
- * 消息区是否交给 WebView。
- *
- * 三态：强制开 / 强制关 / 自动（助手标记、卡内容探测、世界书里有没有网页）。
- * ChatPage 与 ChatPageContent 必须共用同一份判定——前者据此决定要不要关掉抽屉手势。
- */
-private fun resolveFrontendCardMode(setting: Settings, conversation: Conversation): Boolean {
-    val assistant = setting.getAssistantOf(conversation)
-    return when (assistant.frontendCardMode) {
-        me.rerere.rikkahub.data.model.FrontendCardMode.ALWAYS -> true
-        me.rerere.rikkahub.data.model.FrontendCardMode.TAVERN -> true
-        me.rerere.rikkahub.data.model.FrontendCardMode.NEVER -> false
-        me.rerere.rikkahub.data.model.FrontendCardMode.AUTO ->
-            assistant.frontendCardPreferred ||
-                assistant.hasFrontendCardContent() ||
-                setting.lorebooks.any { book ->
-                    book.id in assistant.lorebookIds && book.entries.any { entry ->
-                        entry.content.contains("<html", true) || entry.content.contains("<body", true)
-                    }
-                }
     }
 }
 
@@ -469,6 +454,142 @@ private fun ChatPageContent(
         }.orEmpty()
     }
 
+    // STscript 中枢：输入框 /、JS triggerSlash 与快速回复共用同一宿主构造
+    val currentContext = rememberUpdatedState(context)
+    val currentToaster = rememberUpdatedState(toaster)
+    val currentInputState = rememberUpdatedState(inputState)
+    val openSlashConversation: (Uuid) -> Unit = remember(navController, scope) {
+        { id -> scope.launch { navigateToChatPage(navController, chatId = id) } }
+    }
+    DisposableEffect(vm) {
+        StSlashExecutor.debugLogger = { msg -> TavernRuntimeManager.appendLog("info", msg) }
+        TavernRuntimeManager.slashRunner = { script ->
+            StSlashExecutor.execute(
+                script,
+                buildChatSlashHost(currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation),
+            )
+        }
+        TavernRuntimeManager.quietGenerator = { prompt, raw, sys ->
+            val host = buildChatSlashHost(currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation)
+            if (raw) {
+                host.genRaw(prompt = prompt, systemPrompt = sys).orEmpty()
+            } else {
+                host.gen(prompt = prompt, asRole = "system", lock = false, length = 0, name = null, trim = false).orEmpty()
+            }
+        }
+        TavernRuntimeManager.appendLog("info", "[slash] slashRunner bound conv=" + conversation.id)
+        onDispose {
+            // 不置空：切会话时旧 entry 的 onDispose 晚于新 entry 的绑定
+        }
+    }
+
+    // 酒馆运行时接线：只在 COMPAT（华灯兼容）模式拉起离屏 WebView，NATIVE 纯原生不启动
+    val tavernRuntimeEnabled = assistant.frontendCardMode == FrontendCardMode.COMPAT
+    DisposableEffect(tavernRuntimeEnabled) {
+        onDispose {
+            // 同样不置空 supplier：切换会话/助手时新 entry 的绑定先于旧 entry 的清理
+        }
+    }
+    LaunchedEffect(tavernRuntimeEnabled, conversation.id, assistant.id) {
+        if (!tavernRuntimeEnabled) return@LaunchedEffect
+        val appContext = context.applicationContext
+        TavernRuntimeManager.ensureStarted(appContext)
+        TavernRuntimeManager.setActiveAssistantId(assistant.id.toString())
+        TavernRuntimeManager.activeAssistantSupplier = {
+            vm.latestSettingsSnapshot().getAssistantOf(vm.conversation.value)
+        }
+        TavernRuntimeManager.chatJsonSupplier = {
+            buildTavernChatJson(vm.conversation.value, vm.latestSettingsSnapshot())
+        }
+        TavernRuntimeManager.chatUpdater = { json -> vm.applyRuntimeChatUpdates(json) }
+        TavernRuntimeManager.tavernScriptsSupplier = {
+            buildTavernScriptsJson(vm.assistant.value, vm.latestSettingsSnapshot())
+        }
+        TavernRuntimeManager.tavernLorebookSupplier = { name ->
+            buildLorebookJson(vm.assistant.value, name, vm.latestSettingsSnapshot()) { requested, stored ->
+                TavernRuntimeManager.appendLog("warn", "[lorebook] trim-match '$requested' -> '$stored'")
+            }
+        }
+        TavernRuntimeManager.tavernCharacterSupplier = { buildCharacterJson(vm.assistant.value) }
+        TavernRuntimeManager.worldNamesSupplier = {
+            buildWorldNamesJson(vm.latestSettingsSnapshot(), vm.assistant.value)
+        }
+        TavernRuntimeManager.thirdPartyExtensionsSupplier = {
+            buildRuntimeExtensionsJson(
+                listExtensions(appContext),
+                vm.latestSettingsSnapshot().huadengSettings.tavernThirdPartyDisabled,
+            )
+        }
+        TavernRuntimeManager.thirdPartySettingsSupplier = {
+            vm.latestSettingsSnapshot().huadengSettings.tavernExtensionSettings
+        }
+        TavernRuntimeManager.thirdPartySettingsSaver = { json ->
+            vm.patchSettings { s ->
+                s.copy(huadengSettings = s.huadengSettings.copy(tavernExtensionSettings = json))
+            }
+        }
+        TavernRuntimeManager.lorebookUpdater = { name, json -> vm.applyLorebookUpdate(name, json) }
+        TavernRuntimeManager.lorebookUpserter = { name, json -> vm.applyLorebookUpsert(name, json) }
+        TavernRuntimeManager.lorebookCreator = { name, entries, replace ->
+            vm.createOrReplaceLorebook(name, entries, replace)
+        }
+        TavernRuntimeManager.lorebookDeleter = { name -> vm.deleteLorebookByName(name) }
+        TavernRuntimeManager.lorebookRebinder = { scopeName, namesJson ->
+            vm.rebindLorebooks(scopeName, namesJson)
+        }
+        TavernRuntimeManager.chatInserter = { json -> vm.insertRuntimeChatMessages(json) }
+        TavernRuntimeManager.chatDeleter = { idsJson -> vm.deleteRuntimeChatMessages(idsJson) }
+        TavernRuntimeManager.chatSaver = {
+            vm.saveConversationAsync()
+            true
+        }
+        TavernRuntimeManager.assistantMessageInserter = { text ->
+            if (text.isBlank()) {
+                false
+            } else {
+                vm.handleInsertMessage(MessageRole.ASSISTANT, text)
+                true
+            }
+        }
+        TavernRuntimeManager.userMessageSender = { text ->
+            if (text.isBlank()) {
+                false
+            } else {
+                vm.handleMessageSend(listOf(UIMessagePart.Text(text)))
+                true
+            }
+        }
+        // 目标仓库的 handleMessageSend 没有落库回执，这里只做乐观回执
+        TavernRuntimeManager.userMessageSenderWithReceipt = { text, answer, onPersisted ->
+            if (text.isBlank()) {
+                onPersisted(false)
+                false
+            } else {
+                vm.handleMessageSend(listOf(UIMessagePart.Text(text)), answer)
+                onPersisted(true)
+                true
+            }
+        }
+        TavernRuntimeManager.generationStopper = {
+            val hadGeneration = vm.conversationJob.value != null
+            if (hadGeneration) vm.stopGeneration()
+            hadGeneration
+        }
+        if (!setting.init) TavernRuntimeManager.setActiveConversation(conversation.id.toString())
+        TavernRuntimeManager.appendLog(
+            "info",
+            "[route] tavern bound conv=" + conversation.id + " assistant=" + assistant.id,
+        )
+    }
+
+    // 输入框里未被 ChatInput 内置命令命中的 / 文本走完整 StSlashExecutor
+    fun runSlashScript(script: String) {
+        val host = buildChatSlashHost(currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation)
+        val result = runCatching { StSlashExecutor.execute(script.trim(), host) }
+            .getOrElse { e -> "(slash error: " + (e.message ?: e.javaClass.simpleName) + ")" }
+        if (result.isNotBlank()) toaster.show(result)
+    }
+
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
 
     var editingSummaryId by remember(conversation.id) { mutableStateOf<Uuid?>(null) }
@@ -501,18 +622,19 @@ private fun ChatPageContent(
         modifier = Modifier.fillMaxSize()
     ) {
         AssistantBackground(setting = setting, modifier = Modifier.hazeSource(hazeState))
-    // WebView 工具条点按钮 → 原生菜单；处理完清空避免重复触发
-    var proxyMenu by remember { mutableStateOf<String?>(null) }
-    val pageScope = rememberCoroutineScope()
-    // 三态：自动识别（开场白/角色世界书含网页）/ 强制开 / 强制关
-    val frontendCardPreferredNow = remember(setting, conversation) {
-        resolveFrontendCardMode(setting, conversation)
-    }
-    // 前端插件只在前端 WebView 模式生效：脚本随启用状态变化重新下发
     val pluginManager: me.rerere.rikkahub.plugin.manager.PluginManager = koinInject()
     val pluginList by pluginManager.plugins.collectAsStateWithLifecycle()
     val pluginMessageActions = remember(pluginList) {
         pluginList.filter { it.isEnabled }.flatMap { it.manifest.messageActions }
+    }
+
+    // WebView 工具条点按钮 → 原生菜单；处理完清空避免重复触发
+    var proxyMenu by remember { mutableStateOf<String?>(null) }
+    val pageScope = rememberCoroutineScope()
+    val chatAssistant = setting.getAssistantOf(conversation)
+    // 对话兼容模式：整块消息区交给单个 WebView，标题栏与输入栏保持原生
+    val frontendCardPreferredNow = remember(setting, conversation) {
+        resolveFrontendCardMode(setting, conversation)
     }
     var frontendScriptsJson by remember { mutableStateOf("[]") }
     LaunchedEffect(frontendCardPreferredNow, pluginList) {
@@ -521,15 +643,11 @@ private fun ChatPageContent(
     // WebView 里点消息 → 用原生对话框做操作，功能与原生列表一致
     var webActionMessageId by remember { mutableStateOf<Uuid?>(null) }
     var webCopyMessage by remember { mutableStateOf<UIMessage?>(null) }
-    // 页面里的图片点击：交给原生全屏预览器
     var webPreviewImage by remember { mutableStateOf<String?>(null) }
-    // 预览页要配色，Composable 上下文先取出来给回调用
     val webPreviewColorScheme = MaterialTheme.colorScheme
     val tts = LocalTTSState.current
-    // 页面那排操作按钮要跟原生一样反映朗读状态
     val ttsSpeaking by tts.isSpeaking.collectAsStateWithLifecycle()
     val ttsAvailable by tts.isAvailable.collectAsStateWithLifecycle()
-    // 翻译与原生消息菜单同一入口：先选目标语言，不直接用系统语言
     var webTranslateMessage by remember { mutableStateOf<UIMessage?>(null) }
     var webReasoningMenuId by remember { mutableStateOf<Uuid?>(null) }
     var webReasoningMessageId by remember { mutableStateOf<Uuid?>(null) }
@@ -550,7 +668,6 @@ private fun ChatPageContent(
                     transformers = listOf(
                         me.rerere.rikkahub.data.ai.transformers.ThinkTagTransformer,
                         me.rerere.rikkahub.data.ai.transformers.OutputTagCleanupTransformer,
-                        // 流式期间不跑正则，生成结束后再一次性生效
                     ) + if (loadingJob == null) listOf(
                         me.rerere.rikkahub.data.ai.transformers.RegexVisualTransformer,
                     ) else emptyList(),
@@ -609,13 +726,10 @@ private fun ChatPageContent(
         } else if (list.size == previousCount && !nowLoading && !previouslyLoading) {
             val currentIds = list.map { it.id.toString() }
             val previousIdList = previousIds.split(",")
-            // 第一个换掉的位置就是被重 roll / 切分支的那条消息
             val changedIndex = currentIds.indices.firstOrNull { i ->
                 i >= previousIdList.size || currentIds[i] != previousIdList[i]
             }
             when {
-                // 条数不变而选中的消息换了 → 重 roll / 切分支，不是编辑。
-                // 参数按酒馆语义给消息 id，而不是下标
                 changedIndex != null -> webEvents.tryEmit(
                     WebUiEvent("MESSAGE_SWIPED", "[\"${currentIds[changedIndex]}\"]"),
                 )
@@ -670,11 +784,8 @@ private fun ChatPageContent(
             val barKeyboard = LocalSoftwareKeyboardController.current
                 val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
                 val voiceState by vm.voiceSession.state.collectAsStateWithLifecycle()
-                // 前端卡（HTML 文档 WebView）在场时禁用输入栏模糊/玻璃：
-                val hasFrontendCard = frontendCardPreferredNow
                 ChatInput(
-                    hasFrontendCard = hasFrontendCard,
-                    hideToolbar = false,
+                    hasFrontendCard = frontendCardPreferredNow,
                     proxyMenu = proxyMenu,
                     onProxyMenuHandled = { proxyMenu = null },
                     onStartVoiceMode = onStartVoiceMode,
@@ -702,6 +813,14 @@ private fun ChatPageContent(
                         )
                     },
                     onSendClick = {
+                        val slashText = inputState.textContent.text.toString().trimStart()
+                        if (slashText.startsWith("/") && !inputState.isEditing()) {
+                            runSlashScript(slashText)
+                            inputState.clearInput()
+                            barFocusManager.clearFocus(force = true)
+                            barKeyboard?.hide()
+                            return@ChatInput
+                        }
                         if (currentChatModel == null) {
                             toaster.show(context.getString(R.string.slash_toast_no_model), type = ToastType.Error)
                             return@ChatInput
@@ -724,6 +843,14 @@ private fun ChatPageContent(
                         }
                     },
                     onLongSendClick = {
+                        val slashText = inputState.textContent.text.toString().trimStart()
+                        if (slashText.startsWith("/") && !inputState.isEditing()) {
+                            runSlashScript(slashText)
+                            inputState.clearInput()
+                            barFocusManager.clearFocus(force = true)
+                            barKeyboard?.hide()
+                            return@ChatInput
+                        }
                         if (inputState.isEditing()) {
                             vm.handleMessageEdit(inputState.getContents(), inputState.editingMessage!!)
                         } else {
@@ -885,16 +1012,9 @@ private fun ChatPageContent(
                 )
             },
         ) { innerPadding ->
-            // 界面 WebView 化只在两种情况下启用：导入角色卡时检测到前端自动置位，
-            val chatAssistant = setting.getAssistantOf(conversation)
-            // 只有该助手被标记为前端卡会话时才走 WebView，普通会话一律原生
-            val frontendCardMode = frontendCardPreferredNow
-            // 原生酒馆模式：内核换成内置的 SillyTavern 前端，界面外壳仍是原生的
-            val tavernMode = remember(chatAssistant.id, chatAssistant.frontendCardMode) {
-                chatAssistant.frontendCardMode == me.rerere.rikkahub.data.model.FrontendCardMode.TAVERN
-            }
+
             webTranslateMessage?.let { target ->
-                me.rerere.rikkahub.ui.components.message.LanguageSelectionDialog(
+                LanguageSelectionDialog(
                     onLanguageSelected = { locale ->
                         vm.translateMessage(target, locale)
                         webTranslateMessage = null
@@ -917,7 +1037,6 @@ private fun ChatPageContent(
                     }
                     ChatMessageActionsSheet(
                         message = message,
-                        // 用消息当时的模型显示名，查不到才退回当前模型
                         model = message.modelId?.let { id ->
                             setting.providers.flatMap { it.models }.find { it.id == id }
                         } ?: currentChatModel,
@@ -926,7 +1045,7 @@ private fun ChatPageContent(
                             editMessage(message)
                         },
                         onShare = {
-                            val text = message.parts.filterIsInstance<me.rerere.ai.ui.UIMessagePart.Text>()
+                            val text = message.parts.filterIsInstance<UIMessagePart.Text>()
                                 .joinToString("\n") { it.text }
                             val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
                                 type = "text/plain"
@@ -945,7 +1064,7 @@ private fun ChatPageContent(
                         onToggleFavorite = node?.let { target -> { vm.toggleMessageFavorite(target) } },
                         onWebViewPreview = {
                             val text = message.parts
-                                .filterIsInstance<me.rerere.ai.ui.UIMessagePart.Text>()
+                                .filterIsInstance<UIMessagePart.Text>()
                                 .joinToString("\n\n") { it.text }
                                 .trim()
                             if (text.isNotBlank()) {
@@ -958,14 +1077,12 @@ private fun ChatPageContent(
                     )
                 }
             }
-            // 选择复制：与原生消息排同一张面板
             webCopyMessage?.let { message ->
                 ChatMessageCopySheet(
                     message = message,
                     onDismissRequest = { webCopyMessage = null },
                 )
             }
-            // 图片预览：与原生消息里的图片同一套查看器
             webPreviewImage?.let { url ->
                 ImagePreviewDialog(
                     images = listOf(url),
@@ -1039,16 +1156,8 @@ private fun ChatPageContent(
                 }
             }
 
-            if (tavernMode) {
-                TavernSurface(
-                    assistantName = chatAssistant.name,
-                    appSettings = setting,
-                    model = currentChatModel,
-                    conversationId = conversation.id,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else if (frontendCardMode) {
-                // 前端卡专属模式：整块消息区交给单个 WebView，标题栏与输入栏保持原生
+            if (frontendCardPreferredNow) {
+                // 对话兼容模式：整块消息区交给单个 WebView，标题栏与输入栏保持原生
                 val uriHandler = LocalUriHandler.current
                 Box(modifier = Modifier.fillMaxSize()) {
                 WebChatSurface(
@@ -1723,6 +1832,7 @@ private fun ChatPageContent(
                                 webScrollToMessageId = webVisibleNodes.getOrNull(index)?.currentMessage?.id?.toString()
                             },
                         )
+
                     }
                 }
                 }
@@ -1769,7 +1879,11 @@ private fun ChatPageContent(
                 },
 
                 onUpdateMessage = { newNode ->
+                    val previousNode = conversation.messageNodes.firstOrNull { it.id == newNode.id }
                     vm.selectMessageNode(newNode.id, newNode.selectIndex)
+                    if (previousNode?.selectIndex != newNode.selectIndex) {
+                        vm.notifyMessageSwiped(newNode)
+                    }
                 },
                 onClickSuggestion = { suggestion ->
                     inputState.editingMessage = null
@@ -1906,6 +2020,7 @@ private fun ChatFilesPickerSheet(
                     )
                 }
             },
+            onUpdateConversationInjections = vm::updateConversationInjections,
         )
     }
 }
@@ -1934,9 +2049,7 @@ private fun TopBar(
     }
     val nav = LocalNavController.current
 
-    // 前端卡（WebView）模式：消息区在 WebView 里，原生 ChatList 的顶部渐隐不生效，
-    // 顶部会完全透明、标题压在背景图上不可读。这里补一层按主题背景色的渐变遮罩——
-    // 只做普通矩形绘制，不采样 WebView 硬件层（叠加采样正是闪退的来源）。
+    // 消息区在 WebView 里时原生列表的顶部渐隐不生效，补一层按主题背景色的遮罩
     val scrimColor = MaterialTheme.colorScheme.background
     val topScrimModifier = if (frontendCardMode) {
         Modifier.drawWithCache {
@@ -2158,21 +2271,25 @@ private fun GreetingPickerDialog(
     }
 }
 
-// WebView 变量域：从设置里取出 local/global 作用域
-private fun buildVariablesJson(settings: Settings): String {
-    val scopes = settings.huadengSettings.webviewVariables
-    return kotlinx.serialization.json.buildJsonObject {
-        scopes.forEach { (scope, vars) ->
+
+// 前端卡动作名，页面回传时据此分流到原生能力
+private val WEB_ACTIONS = setOf("copy", "delete", "regenerate", "translate", "favorite", "share", "edit", "reasoning_menu", "speak", "menu")
+
+// ChatPage 与 ChatPageContent 共用同一份判定：只有「对话兼容模式」整页交给 WebView
+private fun resolveFrontendCardMode(setting: Settings, conversation: Conversation): Boolean =
+    setting.getAssistantOf(conversation).frontendCardMode == FrontendCardMode.CONVERSATION
+
+// WebView 变量域：从设置里取出各个作用域
+private fun buildVariablesJson(settings: Settings): String =
+    kotlinx.serialization.json.buildJsonObject {
+        settings.huadengSettings.webviewVariables.forEach { (scope, vars) ->
             put(scope, kotlinx.serialization.json.JsonObject(vars))
         }
     }.toString()
-}
 
 // 页面回传的变量域快照，转成可持久化的结构（保留原始 JSON 类型）
 private fun parseVariablesJson(json: String): Map<String, Map<String, kotlinx.serialization.json.JsonElement>> = runCatching {
     val obj = kotlinx.serialization.json.Json.parseToJsonElement(json) as? kotlinx.serialization.json.JsonObject
         ?: return emptyMap()
-    obj.mapValues { (_, value) ->
-        (value as? kotlinx.serialization.json.JsonObject)?.toMap().orEmpty()
-    }
+    obj.mapValues { (_, value) -> (value as? kotlinx.serialization.json.JsonObject)?.toMap().orEmpty() }
 }.getOrDefault(emptyMap())

@@ -299,6 +299,7 @@ val dataSourceModule = module {
             pluginToolProvider = get(),
             semanticStateStore = get(),
             queryPlanner = get(),
+            usageRecorder = get(),
         )
     }
 

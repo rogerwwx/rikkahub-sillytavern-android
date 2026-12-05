@@ -1,7 +1,12 @@
 package me.rerere.rikkahub.data.model
 
 import kotlinx.serialization.SerialName
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.MessageRole
@@ -16,14 +21,25 @@ import me.rerere.rikkahub.utils.SimpleCache
 import java.util.concurrent.TimeUnit
 import kotlin.uuid.Uuid
 
-// 界面 WebView 化：自动识别 / 总是 WebView / 总是原生
-@Serializable
+// COMPAT = 华灯兼容模式（逐条消息内嵌卡片），CONVERSATION = 对话兼容模式（整页 WebView），NATIVE = 纯原生文本。
+// 旧 AUTO/ALWAYS/TAVERN 一律落 COMPAT，NEVER 落 NATIVE
+@Serializable(with = FrontendCardModeSerializer::class)
 enum class FrontendCardMode {
-    AUTO,
-    ALWAYS,
-    NEVER,
-    // 内置 SillyTavern 前端：酒馆脚本、前端卡、正则都按酒馆那套跑
-    TAVERN,
+    COMPAT,
+    CONVERSATION,
+    NATIVE,
+}
+
+object FrontendCardModeSerializer : KSerializer<FrontendCardMode> {
+    override val descriptor = PrimitiveSerialDescriptor("FrontendCardMode", PrimitiveKind.STRING)
+    override fun deserialize(decoder: Decoder): FrontendCardMode =
+        when (val raw = decoder.decodeString()) {
+            "NEVER" -> FrontendCardMode.NATIVE
+            "CONVERSATION", "WEBVIEW", "WHOLE" -> FrontendCardMode.CONVERSATION
+            else -> if (raw == "NATIVE") FrontendCardMode.NATIVE else FrontendCardMode.COMPAT
+        }
+
+    override fun serialize(encoder: Encoder, value: FrontendCardMode) = encoder.encodeString(value.name)
 }
 
 @Serializable
@@ -66,10 +82,12 @@ data class Assistant(
     val mergeGreetings: Boolean = false,
     // 导入的角色卡自带前端（HTML 卡片）时置位：聊天页据此直接进前端模式。
     val frontendCardPreferred: Boolean = false,
-    // 界面 WebView 化：默认自动识别（开场白/角色世界书含网页时切换）
-    val frontendCardMode: FrontendCardMode = FrontendCardMode.AUTO,
+    // 默认开卡片渲染（华灯兼容模式）
+    val frontendCardMode: FrontendCardMode = FrontendCardMode.COMPAT,
     val quickMessageIds: Set<Uuid> = emptySet(),
     val regexes: List<AssistantRegex> = emptyList(),
+    // 正则总开关：关掉后这张卡的正则全部不生效，子项保留各自开关
+    val regexesEnabled: Boolean = true,
     val reasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
     val maxTokens: Int? = null,
     val customHeaders: List<CustomHeader> = emptyList(),
@@ -136,7 +154,11 @@ data class Assistant(
     val crossWindowMemoryCompressionThresholdChars: Int = 12000,
     // 压缩时保留的最近原文条数
     val crossWindowMemoryTailEntries: Int = 16,
-)
+) {
+    /** 总开关关闭时整张卡的正则都不生效 */
+    val effectiveRegexes: List<AssistantRegex>
+        get() = if (regexesEnabled) regexes else emptyList()
+}
 
 @Serializable
 data class QuickMessage(
@@ -191,6 +213,8 @@ data class RegexGroup(
     val id: Uuid = Uuid.random(),
     val name: String = "",
     val source: RegexGroupSource = RegexGroupSource.CUSTOM,
+    // 分组总开关：关闭后组内正则全部跳过，子项开关保留原状
+    val enabled: Boolean = true,
     val regexes: List<AssistantRegex> = emptyList(),
 )
 
@@ -235,7 +259,7 @@ fun String.replaceRegexes(
     scope: AssistantAffectScope,
     visual: Boolean = false,
     depth: Int = 0, // 官方酒馆深度语义：1 = 最新一条消息；0/未知 = 不按深度过滤
-): String = replaceRegexes(assistant?.regexes.orEmpty(), scope, visual, depth)
+): String = replaceRegexes(assistant?.effectiveRegexes.orEmpty(), scope, visual, depth)
 
 /** 对用户输入的文本应用助手作用于用户消息的正则替换 */
 fun List<UIMessagePart>.replaceUserRegexes(assistant: Assistant): List<UIMessagePart> = map { part ->
@@ -563,11 +587,20 @@ enum class InjectionPosition {
     @SerialName("author_note")
     AUTHOR_NOTE,            // Author's Note 位置（由用户设置决定，不固定）
 
+    @SerialName("before_author_note")
+    BEFORE_AUTHOR_NOTE,     // 官方 ANTop (position=2)：Author's Note 之前
+
+    @SerialName("after_author_note")
+    AFTER_AUTHOR_NOTE,      // 官方 ANBottom (position=3)：Author's Note 之后
+
     @SerialName("em_top")
     EM_TOP,                 // 官方 EMTop：示例消息之前
 
     @SerialName("em_bottom")
     EM_BOTTOM,              // 官方 EMBottom：示例消息之后
+
+    @SerialName("outlet")
+    OUTLET,                 // 官方 outlet：不直接注入，经 {{outlet::name}} 宏引用展开
 }
 
 /**
@@ -601,6 +634,7 @@ sealed class PromptInjection {
         override val content: String = "",
         override val injectDepth: Int = 4,
         override val role: MessageRole = MessageRole.USER,
+        val presetGroup: String? = null,                 // 预设来源分组（酒馆预设文件名；null=未分组）
     ) : PromptInjection()
 
     /**
@@ -638,6 +672,7 @@ sealed class PromptInjection {
         // 官方 extensions.delay_until_recursion：true
         @Serializable(with = DelayUntilRecursionSerializer::class)
         val delayUntilRecursion: Int = 0,
+        val outletName: String = "",                     // 酒馆 extensions.outlet_name（position=OUTLET 时被 {{outlet::name}} 展开）
         val useProbability: Boolean = true,              // 是否启用概率过滤（false=忽略probability直接触发）
         val inclusionGroup: String = "",                 // 本地遗留字段（官方无此字段；官方分组用顶层 group 逗号分隔）
         val useGroupScoring: Boolean = false,            // 酒馆 extensions.use_group_scoring（按匹配关键词数选组胜者）
@@ -1075,13 +1110,24 @@ val ALWAYS_ADD_LOCAL_TOOLS: List<LocalToolOption> = listOf(
     LocalToolOption.PresentFile,
 )
 
+/** 把已经不存在的旧序列名换成现在的选项，只做映射，不动用户关掉的开关 */
+fun Assistant.withMigratedLocalTools(): Assistant {
+    if (localTools.none { it == LocalToolOption.PhoneControlLegacy }) return this
+    return copy(
+        localTools = localTools.map {
+            if (it == LocalToolOption.PhoneControlLegacy) LocalToolOption.PhoneUse else it
+        }.distinct()
+    )
+}
+
 fun Assistant.withNewLocalTools(): Assistant {
+    val mapped = withMigratedLocalTools().localTools
     val missing = buildList {
-        if (localTools.isEmpty() || LEGACY_LOCAL_TOOLS.containsAll(localTools)) {
-            addAll(DEFAULT_NEW_LOCAL_TOOLS.filterNot { it in localTools })
+        if (mapped.isEmpty() || LEGACY_LOCAL_TOOLS.containsAll(mapped)) {
+            addAll(DEFAULT_NEW_LOCAL_TOOLS.filterNot { it in mapped })
         }
-        addAll(ALWAYS_ADD_LOCAL_TOOLS.filterNot { it in localTools })
+        addAll(ALWAYS_ADD_LOCAL_TOOLS.filterNot { it in mapped })
     }
-    if (missing.isEmpty()) return this
-    return copy(localTools = localTools + missing)
+    if (missing.isEmpty() && mapped == localTools) return this
+    return copy(localTools = mapped + missing)
 }

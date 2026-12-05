@@ -75,6 +75,7 @@
     android:fullBackupContent="@xml/backup_rules"
     android:icon="@mipmap/ic_launcher"
     android:label="@string/app_name"
+    android:networkSecurityConfig="@xml/network_security_config"
     android:supportsRtl="true"
     android:theme="@style/Theme.Rikkahub"
     android:usesCleartextTraffic="true"
@@ -90,6 +91,10 @@
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
+      <!-- 桌面图标是 activity-alias，静态快捷方式必须声明在实际的启动入口上 -->
+      <meta-data
+        android:name="android.app.shortcuts"
+        android:resource="@xml/shortcuts" />
     </activity-alias>
     <activity-alias
       android:name=".IconCatBody"
@@ -101,6 +106,10 @@
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
+      <!-- 桌面图标是 activity-alias，静态快捷方式必须声明在实际的启动入口上 -->
+      <meta-data
+        android:name="android.app.shortcuts"
+        android:resource="@xml/shortcuts" />
     </activity-alias>
     <activity-alias
       android:name=".IconCatHead"
@@ -112,6 +121,10 @@
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
+      <!-- 桌面图标是 activity-alias，静态快捷方式必须声明在实际的启动入口上 -->
+      <meta-data
+        android:name="android.app.shortcuts"
+        android:resource="@xml/shortcuts" />
     </activity-alias>
     <activity-alias
       android:name=".IconEarth"
@@ -123,6 +136,10 @@
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
+      <!-- 桌面图标是 activity-alias，静态快捷方式必须声明在实际的启动入口上 -->
+      <meta-data
+        android:name="android.app.shortcuts"
+        android:resource="@xml/shortcuts" />
     </activity-alias>
     <activity-alias
       android:name=".IconCatCute"
@@ -134,6 +151,10 @@
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
+      <!-- 桌面图标是 activity-alias，静态快捷方式必须声明在实际的启动入口上 -->
+      <meta-data
+        android:name="android.app.shortcuts"
+        android:resource="@xml/shortcuts" />
     </activity-alias>
     <activity-alias
       android:name=".IconGoogle"
@@ -145,6 +166,10 @@
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
+      <!-- 桌面图标是 activity-alias，静态快捷方式必须声明在实际的启动入口上 -->
+      <meta-data
+        android:name="android.app.shortcuts"
+        android:resource="@xml/shortcuts" />
     </activity-alias>
     <!-- AI 浏览器代理：独立全屏 Activity，主界面零布局侵入 -->
     <activity
@@ -190,6 +215,11 @@
 
       <intent-filter>
         <action android:name="me.rerere.rikkahub.action.MEDIA_CREATION" />
+        <category android:name="android.intent.category.DEFAULT" />
+      </intent-filter>
+      <!-- 桌面快捷方式靠这个 filter 解析，缺了桌面会报「快捷方式已失效」 -->
+      <intent-filter>
+        <action android:name="me.rerere.rikkahub.action.DATA_RESCUE" />
         <category android:name="android.intent.category.DEFAULT" />
       </intent-filter>
 
@@ -241,24 +271,20 @@
       android:foregroundServiceType="dataSync">
     </service>
 
-    <!-- 手机控制：无障碍读屏 + 手势 -->
+    <!-- 手机操作：无障碍读屏 + 手势。Android 11 以下不启用，系统的无障碍设置里也不会出现这一项 -->
     <service
-      android:name=".service.phone.PhoneAccessibilityService"
+      android:name=".phoneuse.PhoneUseAccessibilityService"
+      android:enabled="@bool/phone_use_supported"
       android:exported="true"
-      android:label="@string/phone_control_accessibility_label"
+      android:label="@string/phone_use_accessibility_label"
       android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
       <intent-filter>
         <action android:name="android.accessibilityservice.AccessibilityService" />
       </intent-filter>
       <meta-data
         android:name="android.accessibilityservice"
-        android:resource="@xml/phone_accessibility_config" />
+        android:resource="@xml/phone_use_accessibility" />
     </service>
-
-    <!-- 通知上的暂停 / 继续 / 结束按钮 -->
-    <receiver
-      android:name=".service.phone.PhoneControlActionReceiver"
-      android:exported="false" />
 
     <!-- 语音/视频通话前台服务：ASR→LLM→TTS 本地通话循环 -->
     <service
