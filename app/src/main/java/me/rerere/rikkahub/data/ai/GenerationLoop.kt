@@ -65,6 +65,7 @@ import me.rerere.rikkahub.data.memory.semantic.planSemanticStateInjection
 import me.rerere.rikkahub.data.memory.semantic.renderSemanticStateBriefForRerank
 import me.rerere.rikkahub.data.memory.semantic.renderSemanticStateForRewrite
 import me.rerere.rikkahub.data.memory.semantic.semanticStatePrefixHash
+import me.rerere.rikkahub.data.memory.semantic.semanticStateTailVisible
 import me.rerere.rikkahub.data.memory.semantic.inspectSemanticNarrativeAttempt
 import me.rerere.rikkahub.data.memory.semantic.semanticContextExcerpt
 import me.rerere.rikkahub.data.memory.semantic.recordSemanticInjectionSafely
