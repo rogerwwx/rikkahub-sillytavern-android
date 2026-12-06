@@ -33,5 +33,8 @@ class SemanticQueryPlanningPoolTest {
         val many = (1..9).map { hit("new$it") }
         assertEquals(6,SemanticJevAssist.selectPlannedRerankPool(baseline.take(1)+many,6,
             listOf("b1"),many.map { it.memory.id }).size)
+        // 1:1 重写直查模式：无基线候选时全额名额给重写路
+        val direct = SemanticJevAssist.selectPlannedRerankPool(many, 6, emptyList(), many.map { it.memory.id })
+        assertEquals((1..6).map { "new$it" }, direct.map { it.memory.id })
     }
 }

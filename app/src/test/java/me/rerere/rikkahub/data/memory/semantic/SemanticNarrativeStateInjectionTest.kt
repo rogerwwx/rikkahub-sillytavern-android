@@ -13,8 +13,18 @@ class SemanticNarrativeStateInjectionTest {
     private val old = DreamMessage("old-node", "old", "assistant", "左腕受伤", 0, true)
     private val tail = DreamMessage("current-node", current.id.toString(), "user", current.toText(), 1, true)
     private val view = SemanticStateView(
-        SemanticStateCheckpoint(assistantId = "a", conversationId = "c", coveredCount = 1,
-            prefixHash = "prefix", entries = emptyList(), revision = "state-v1"),
+        emptySemanticState("a", "c").copy(
+            coveredCount = 1,
+            prefixHash = semanticStatePrefixHash(listOf(old, tail), 1),
+        ).let { base ->
+            // 用合法前缀构造测试视图，便于核验前缀匹配与尾部缺口行为。
+            planSemanticStateChanges(
+                emptySemanticState("a", "c"),
+                SemanticStateDraft(emptySemanticState("a", "c").revision, emptyList()),
+                requireNotNull(semanticStateWindow("c", listOf(old, tail), 0, maxTurns = 1)),
+                listOf(old, tail),
+            )
+        },
         listOf(old, tail), 1,
     )
     private val settings = SemanticMemorySettings(enabled = true, narrativeStateEnabled = true)
@@ -35,20 +45,19 @@ class SemanticNarrativeStateInjectionTest {
         assertEquals(planSemanticSourceRecall(recalled, config, "a", "c"), plan.source)
     }
 
-    @Test fun `最小64总预算不会因剩余normalized64越界`() {
+    @Test fun `独立状态预算与RAG预算各自受控`() {
         val memory = SemanticMemoryEntity(id = "m", assistantId = "a", conversationId = "c",
             content = "旧日码头承诺", type = "event")
         val candidates = recalled.copy(hits = listOf(SemanticRecallHit(memory,
             SemanticRankHit(memory.id, 1.0, null, 1.0))))
-        val config = settings.copy(dream = settings.dream.copy(injectionTokenBudget = 64))
+        val config = settings.copy(narrativeStateTokenBudget = 128, dream = settings.dream.copy(injectionTokenBudget = 64))
         val tiny = state.copy(prompt = "已确认。\n")
         val plan = planSemanticNarrativeRequest(tiny, candidates, config, "a", "c")
         assertNotNull(plan.state)
-        assertTrue(plan.estimatedTokens <= 64)
-        assertTrue(estimateTextTokens(plan.state!!.prompt) <= 64 * 40 / 100)
+        assertTrue(estimateTextTokens(plan.state!!.prompt) <= 128)
     }
 
-    @Test fun `不信任状态planner低报估算且超40百分比撤下`() {
+    @Test fun `不信任状态planner低报估算且超独立预算撤下`() {
         val oversized = state.copy(prompt = "伤势".repeat(1000), estimatedTokens = 1)
         val plan = planSemanticNarrativeRequest(oversized, recalled, settings, "a", "c")
         assertNull(plan.state)
@@ -94,10 +103,13 @@ class SemanticNarrativeStateInjectionTest {
             setOf(current.id.toString())).requiresRebuild)
     }
 
-    @Test fun `完整状态但尾正文被裁剪也要求基底重组`() {
+    @Test fun `完整状态但尾正文被裁剪时仍保留带边界声明的状态而前缀失效才重组`() {
         val plan = planSemanticNarrativeRequest(state, recalled, settings, "a", "c")
         val request = listOf(UIMessage.system(plan.prompt))
-        assertTrue(finalizeSemanticNarrativeRequest(plan, view, request,
+        assertFalse(finalizeSemanticNarrativeRequest(plan, view, request,
+            setOf(current.id.toString())).requiresRebuild)
+        val editedView = view.copy(messages = listOf(old.copy(text = "早期已被编辑"), tail))
+        assertTrue(finalizeSemanticNarrativeRequest(plan, editedView, request,
             setOf(current.id.toString())).requiresRebuild)
     }
 
@@ -146,15 +158,12 @@ class SemanticNarrativeStateInjectionTest {
         assertTrue(semanticStateQueryTailVisible(withReply, current.toText(), "assistant: ${reply.text}"))
     }
 
-    @Test fun `planner没拿到更早缺口或只有history摘要就不给状态`() {
+    @Test fun `前缀有效即可提供给重写器而早期编辑后拒绝`() {
         val missing = tail.copy(messageId = "missing", text = "旧轮改变了右腿伤势。")
-        val gap = view.copy(messages = listOf(old, missing, tail))
-        assertFalse(semanticStateQueryTailVisible(gap, current.toText(), ""))
-    }
-
-    @Test fun `按planner限长文本核验超长尾部不能假装完整`() {
-        val longTail = tail.copy(text = "完整的伤势变化".repeat(1500))
-        assertFalse(semanticStateQueryTailVisible(view.copy(messages = listOf(old, longTail)), longTail.text, ""))
+        val gap = view.copy(messages = listOf(old, missing, tail), pendingMessages = 2)
+        assertTrue(semanticStateQueryTailVisible(gap, current.toText(), ""))
+        val edited = view.copy(messages = listOf(old.copy(text = "改写早期"), tail))
+        assertFalse(semanticStateQueryTailVisible(edited, current.toText(), ""))
     }
 
     @Test fun `baseline读取期间改变来源时最终检查拒绝无节选状态`() = runBlocking {

@@ -34,6 +34,8 @@ class SemanticJevAssist(
         recentContext: String,
         settings: SemanticMemorySettings,
         result: SemanticRecallResult,
+        rewrittenIntent: String = "",
+        stateBrief: String = "",
     ): SemanticRecallResult {
         val config = settings.dream.normalized()
         if (!config.jevEnabled || !config.jevRecall) return result
@@ -53,8 +55,10 @@ class SemanticJevAssist(
         val items = pool.mapIndexed { index, hit ->
             RerankItem(hit, index, fusionRankById[hit.memory.id], hit.memory.id in plannedIds)
         }
-        val context = semanticRerankContext(query, recentContext)
-        val state = JevPrompts.memoryRerankState(context)
+        val cleanIntent = rewrittenIntent.trim()
+        val jevContext = semanticRerankContext(query, recentContext, stateBrief = stateBrief, rewrittenIntent = cleanIntent)
+        val httpQuery = if (cleanIntent.isNotBlank()) cleanIntent else jevContext
+        val state = JevPrompts.memoryRerankState(jevContext)
         val dedicated = config.rerankModelId != null
         val backend = if (dedicated) "http" else "jev"
         val guidance = config.rerankInstruction.ifBlank { DEFAULT_SEMANTIC_RERANK_INSTRUCTION }
@@ -77,7 +81,7 @@ class SemanticJevAssist(
             val (batches, skipped) = try {
                 if (failure != null) emptyList<List<RerankItem>>() to 0
                 else planRerankBatches(state, items, selection?.let { selected -> { batch ->
-                    requireNotNull(reranker).requestBytes(selected.parameters(context, batch.map { it.text }, instruct, siliconFlowInstruction))
+                    requireNotNull(reranker).requestBytes(selected.parameters(httpQuery, batch.map { it.text }, instruct, siliconFlowInstruction))
                 } })
             } catch (error: Exception) { failure = safeError(error); emptyList<List<RerankItem>>() to 0 }
             if (failure == null) failure = if (batches.isEmpty()) "候选或检索上下文超出 64KB 请求体预算"
@@ -92,7 +96,7 @@ class SemanticJevAssist(
                     val response = try {
                         if (selection != null) {
                             val response = requireNotNull(reranker).rerank(selection,
-                                selection.parameters(context, batch.map { it.text }, instruct, siliconFlowInstruction)) { diagnostic.httpRequest = it }
+                                selection.parameters(httpQuery, batch.map { it.text }, instruct, siliconFlowInstruction)) { diagnostic.httpRequest = it }
                             require(response.scores.size == batch.size && response.scores.all { it.isFinite() }) { "重排评分不完整或非法" }
                             batch.mapIndexed { index, item -> "r${item.position}" to response.scores[index] }.toMap()
                         } else client.judge(state, questions, 10000, 1) { diagnostic.request = it }.mapValues { it.value.score }
@@ -129,7 +133,8 @@ class SemanticJevAssist(
                 (core + ordered).distinctBy { it.position }.take(normalized.topK).map { it.hit }
             else result.hits
             finishRerank(event, model, items, ordered, hits, failure, normalized, batchDetails, started,
-                backend = backend, instructionMode = config.rerankInstructionMode)
+                backend = backend, instructionMode = config.rerankInstructionMode,
+                usedRewrittenIntent = cleanIntent.isNotBlank())
             return result.copy(hits = hits,
                 filters = result.filters + ("jev_rerank_pool" to pool.size),
                 durationNanos = result.durationNanos + System.nanoTime() - started,
@@ -137,7 +142,8 @@ class SemanticJevAssist(
         } catch (cancel: CancellationException) {
             withContext(NonCancellable) {
                 finishRerank(event, model, items, items, result.hits, "重排判断已取消", normalized,
-                    batchDetails, started, cancelled = true, backend = backend, instructionMode = config.rerankInstructionMode)
+                    batchDetails, started, cancelled = true, backend = backend, instructionMode = config.rerankInstructionMode,
+                    usedRewrittenIntent = cleanIntent.isNotBlank())
             }
             throw cancel
         }
@@ -208,13 +214,15 @@ class SemanticJevAssist(
     private suspend fun finishRerank(event: SemanticDiagnosticEvent, model: String, items: List<RerankItem>,
         ordered: List<RerankItem>, hits: List<SemanticRecallHit>, failure: String?,
         settings: SemanticMemorySettings, batches: List<RerankBatchDiagnostic>, started: Long,
-        cancelled: Boolean = false, backend: String = "jev", instructionMode: String = "none") {
+        cancelled: Boolean = false, backend: String = "jev", instructionMode: String = "none",
+        usedRewrittenIntent: Boolean = false) {
         val keptIds = hits.map { it.memory.id }.toSet()
         val finalRank = ordered.withIndex().associate { (index, item) -> item.hit.memory.id to index + 1 }
         val scores = items.mapNotNull { it.score }
         val details = buildJsonObject {
             put("mode", "rerank")
             put("backend", backend)
+            put("usedRewrittenIntent", usedRewrittenIntent)
             if (backend == "http") put("instructionMode", instructionMode)
             put("model", model)
             put("candidates", items.size)
@@ -330,9 +338,14 @@ private fun planRerankBatches(state: JsonElement, items: List<RerankItem>,
 }
 
 /**
- * 剧情检索上下文；有上限时保留最新部分，资料不当作新的用户消息。
+ * 剧情检索上下文；长当前消息保留首尾（避免末尾换题丢失），资料不当作新的用户消息。
  */
-internal fun semanticRerankContext(query: String, recentContext: String): String {
+internal fun semanticRerankContext(
+    query: String,
+    recentContext: String,
+    stateBrief: String = "",
+    rewrittenIntent: String = "",
+): String {
     val trimmed = recentContext.trim()
     var offset = (trimmed.length - JEV_RERANK_RECENT_CHARS).coerceAtLeast(0)
     // 不从 UTF-16 代理对中间开始；截取后的首行可能缺角色标签，角色从完整输入读取。
@@ -342,9 +355,14 @@ internal fun semanticRerankContext(query: String, recentContext: String): String
         .map { line -> line.substringBefore(':', "").trim() }
         .mapNotNull { RERANK_SPEAKERS[it.lowercase(Locale.ROOT)] }
         .distinct().take(4).toList()
+    val currentScene = semanticContextExcerpt(query.trim(), JEV_RERANK_QUERY_CHARS)
+    val intent = rewrittenIntent.trim()
+    val state = stateBrief.trim()
     return buildString {
         appendLine("检索上下文（召回重排用，不是本轮用户消息）")
-        appendLine("当前场景：${query.trim().take(JEV_RERANK_QUERY_CHARS)}")
+        if (intent.isNotBlank()) appendLine("当前场景意图：$intent")
+        appendLine("当前场景：$currentScene")
+        if (state.isNotBlank()) appendLine("当前已确认场景状态：$state")
         appendLine("参与人物：${speakers.ifEmpty { listOf("按最近上下文推断") }.joinToString("、")}")
         append("最近上下文：\n").append(recent)
     }

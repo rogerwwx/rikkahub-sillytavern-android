@@ -5,20 +5,25 @@ import me.rerere.ai.ui.StreamCompletion
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.limitContext
 
-/** 本轮召回的固定输入；当前消息主导检索，上一回复辅助召回，最近整轮供重排消解场景。 */
+/** 独立于原启发式 query 的多轮对话切片，供查询重写按真实角色轮次理解当前场景。 */
+data class SemanticRewriteTurn(val role: String, val text: String)
+
+/** 本轮召回的固定输入；当前消息主导检索，上一回复辅助召回，最近整轮供重排消解场景，多轮切片独立供重写。 */
 internal data class SemanticRecallInput(
     val currentUserMessage: String,
     val retrievalQuery: String,
     val recentContext: String,
     val previousAssistantMessage: String? = null,
     val historySummary: String = "",
+    val rewriteTurns: List<SemanticRewriteTurn> = emptyList(),
 ) {
     fun cacheKey(revision: String, jevRevision: String, useAssistantContext: Boolean = true,
         queryPlanningEnabled: Boolean = false, plannerRevision: String = "", stateRevision: String = ""): String {
         val queries = semanticRecallQueries(retrievalQuery, previousAssistantMessage, useAssistantContext)
         val baseline = listOf(revision, jevRevision, currentUserMessage, retrievalQuery, recentContext,
             useAssistantContext.toString(), queries.assistantStrategy, *queries.vectorInputs.toTypedArray())
-        val parts = if (queryPlanningEnabled) baseline + listOf(historySummary, plannerRevision, stateRevision) else baseline
+        val rewritePart = rewriteTurns.joinToString("\n") { "${it.role}:${it.text}" }
+        val parts = if (queryPlanningEnabled) baseline + listOf(historySummary, plannerRevision, stateRevision, rewritePart) else baseline
         return semanticContentHash(parts.joinToString("") { "${it.length}:$it" })
     }
 }
@@ -31,13 +36,14 @@ internal fun buildSemanticRecallInput(messages: List<UIMessage>, contextMessageL
     val summary = selected.lastOrNull { it.isContextCheckpoint && !it.isSynthetic }?.toText()
         ?.let { semanticContextExcerpt(it, 4000) }.orEmpty()
     val visible = selected.filterNot { it.isContextCheckpoint || it.isSynthetic }
+    val rewriteTurns = buildSemanticRewriteTurns(visible)
     val currentIndex = visible.indexOfLast { it.role == MessageRole.USER }
     if (currentIndex < 0) {
         // 续写裁剪后可能只剩助手预填；使用这个可见场景，不补回已不可见的用户正文。
         val tail = visible.lastOrNull { it.role == MessageRole.ASSISTANT }
             ?.takeIf { it.toText().isNotBlank() && isSemanticSceneComplete(it) }
         val context = semanticTurnText(listOfNotNull(tail), 1200)
-        return SemanticRecallInput("", context, context, historySummary = summary)
+        return SemanticRecallInput("", context, context, historySummary = summary, rewriteTurns = rewriteTurns)
     }
     val current = visible[currentIndex].toText()
     // 续写、代写及安静生成可能以已有助手回复/预填结尾，它已属于冻结输入中的最新场景。
@@ -63,7 +69,40 @@ internal fun buildSemanticRecallInput(messages: List<UIMessage>, contextMessageL
     val previousAssistant = if (!hasAssistantTail && replies.isNotEmpty() && replies.all(::isSemanticSceneComplete)) {
         replies.last().toText().takeIf { it.isNotBlank() }
     } else null
-    return SemanticRecallInput(current, query, context, previousAssistant, summary)
+    return SemanticRecallInput(current, query, context, previousAssistant, summary, rewriteTurns)
+}
+
+/** 独立构造给查询重写的近期多轮对话（最近最多 6 条、总计 ≤4500 字符），不混入启发式拼接。 */
+internal fun buildSemanticRewriteTurns(visible: List<UIMessage>, maxMessages: Int = 6, maxTotalChars: Int = 4500): List<SemanticRewriteTurn> {
+    val lastIndex = visible.lastIndex
+    val candidates = visible.mapIndexedNotNull { index, message ->
+        val role = when (message.role) {
+            MessageRole.USER -> "user"
+            MessageRole.ASSISTANT -> "assistant"
+            else -> return@mapIndexedNotNull null
+        }
+        val text = message.toText().trim()
+        if (text.isBlank()) return@mapIndexedNotNull null
+        // 之前的助手消息若已截断或工具未完，不送入重写；末条助手预填仍属于当前冻结场景。
+        if (role == "assistant" && index < lastIndex && !isSemanticSceneComplete(message)) return@mapIndexedNotNull null
+        SemanticRewriteTurn(role, text)
+    }.takeLast(maxMessages)
+    if (candidates.isEmpty()) return emptyList()
+    val perMessageCap = (maxTotalChars / candidates.size).coerceAtLeast(300)
+    var remaining = maxTotalChars
+    val bounded = ArrayList<SemanticRewriteTurn>(candidates.size)
+    // 从最新一条倒序分配预算，优先保住最新用户发言和最近一轮回复的完整度。
+    for (index in candidates.indices.reversed()) {
+        val turn = candidates[index]
+        val allowance = minOf(turn.text.length, maxOf(perMessageCap, remaining - index * 200)).coerceAtMost(remaining)
+        if (allowance <= 0) continue
+        val excerpt = semanticContextExcerpt(turn.text, allowance)
+        if (excerpt.isNotBlank()) {
+            bounded += SemanticRewriteTurn(turn.role, excerpt)
+            remaining -= excerpt.length
+        }
+    }
+    return bounded.reversed()
 }
 
 private fun isSemanticSceneComplete(message: UIMessage): Boolean =

@@ -29,8 +29,8 @@ internal class SemanticDreamReferences(
     fun stateId(id: String): String = stateReferences.alias(id)
     fun expandMemoryIds(ids: List<String>): List<String> = ids.map(memoryReferences::original)
 
-    fun parseDraft(text: String, stateOnly: Boolean = false): SemanticDreamDraft {
-        val draft = parseDreamDraft(text, baseRevision, stateOnly)
+    fun parseDraft(text: String, stateOnly: Boolean = false, allowEpisodeSummary: Boolean = false): SemanticDreamDraft {
+        val draft = parseDreamDraft(text, baseRevision, stateOnly, allowEpisodeSummary = allowEpisodeSummary)
         return draft.copy(
             changes = draft.changes.map { change ->
                 change.copy(evidence = change.evidence.map(evidenceReferences::original),

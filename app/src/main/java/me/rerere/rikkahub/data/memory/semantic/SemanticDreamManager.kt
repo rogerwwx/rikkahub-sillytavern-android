@@ -65,6 +65,7 @@ class SemanticDreamManager(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val narrativeStore = SemanticNarrativeStateStore(repository)
+    private val summaryStore = SemanticSummaryForestStore(repository)
     private val locks = ConcurrentHashMap<String, Mutex>()
     private val running = ConcurrentHashMap<String, Pair<String?, Job>>()
     private data class RecallValidation(val key: String, val nextExpiry: Long)
@@ -146,6 +147,22 @@ class SemanticDreamManager(
             val conversation = conversationRepo.getConversationById(Uuid.parse(conversationId))
                 ?.takeIf { it.assistantId.toString() == assistantId } ?: error("当前对话已删除或移出助手")
             narrativeStore.read(assistantId, conversationId, conversation.dreamMessages())
+        }
+
+    /** 只读当前分支上的可逆分级摘要森林视图（L0/L1/L2），不修改或删除任何旧分支节点。 */
+    suspend fun summaryView(assistantId: String, conversationId: String): SemanticSummaryView =
+        conversationRepo.withSourceLock {
+            val conversation = conversationRepo.getConversationById(Uuid.parse(conversationId))
+                ?.takeIf { it.assistantId.toString() == assistantId } ?: error("当前对话已删除或移出助手")
+            summaryStore.readView(assistantId, conversationId, conversation.dreamMessages())
+        }
+
+    /** 手动触发一次分级摘要上层压缩（L0 -> L1 -> L2）；底层节点全部保留。 */
+    suspend fun consolidateSummaries(assistantId: String, conversationId: String): Int =
+        exclusive(assistantId, conversationId) {
+            val settings = config(assistantId)
+            if (!settings.tieredSummaryEnabled) return@exclusive 0
+            consolidateSummaryForestLocked(assistantId, conversationId, settings)
         }
 
     suspend fun selectRange(assistantId: String, conversationId: String, startMessageId: String? = null,
@@ -324,8 +341,11 @@ class SemanticDreamManager(
         val model = modelId?.let { modelSettings.findModelById(it) } ?: error("做梦模型已失效，请重新选择")
         val providerSetting = model.findProvider(modelSettings.providers)?.takeIf { it.enabled }
             ?.copyProvider() ?: error("做梦提供商已失效")
+        val captureEpisodeSummary = config.tieredSummaryEnabled && !plan.stateOnly && range == null
         val signature = dreamHash(stream.toString() + json.encodeToString(config.dream) + json.encodeToString(providerSetting) +
-            json.encodeToString(model) + if (config.narrativeStateEnabled) ":narrative_state" else "")
+            json.encodeToString(model) +
+            (if (config.narrativeStateEnabled) ":narrative_state" else "") +
+            (if (captureEpisodeSummary) ":tiered_summary" else ""))
         val cursorRevision = dreamHash(json.encodeToString(oldCursor))
         val modeRevision = if (checkpoint == null) "" else ":${plan.mode}:${checkpoint.revision}:${plan.updateState}"
         val runId = "dream_run:" + dreamHash("$assistantId:$conversationId:${range?.id ?: ""}:${window.evidence.joinToString { it.evidenceId }}:$signature:$cursorRevision$modeRevision")
@@ -353,7 +373,8 @@ class SemanticDreamManager(
             val candidates = (recalled + core).distinctBy { it.id }
             val references = SemanticDreamReferences(window.evidence, candidates.map { it.id }, checkpoint)
             val systemPrompt = config.dream.reflectionSystemPrompt(narrativeStateEnabled = checkpoint != null,
-                stateOnly = plan.stateOnly, updateState = plan.updateState)
+                stateOnly = plan.stateOnly, updateState = plan.updateState,
+                tieredSummaryEnabled = captureEpisodeSummary)
             // 旧事实只用于比较，不做条数或长度截断；相关候选由召回与核心名额决定。
             val oldContext = candidates.joinToString("\n") {
                 val evidence = dreamSources(it).filter { source -> source.valid }.maxByOrNull { source -> source.createdAt }
@@ -374,7 +395,8 @@ class SemanticDreamManager(
             val response = usageRecorder.wrap(providerManager.getProviderByType(providerSetting),
                 UsageTag(UsageSource.MEMORY, Uuid.parse(assistantId), conversation.id))
                 .generateTextComplete(providerSetting, listOf(UIMessage.system(systemPrompt), UIMessage.user(input)), params, stream)
-            val draft = references.parseDraft(response.message.toText(), plan.stateOnly)
+            val draft = references.parseDraft(response.message.toText(), plan.stateOnly,
+                allowEpisodeSummary = captureEpisodeSummary)
             require(plan.updateState || draft.state?.changes.isNullOrEmpty()) { "非连续记忆窗口不能修改全局剧情状态" }
             var changed = 0
             conversationRepo.withSourceLock {
@@ -385,7 +407,8 @@ class SemanticDreamManager(
                 val liveProvider = liveModel?.findProvider(liveSettings.providers)
                 require(liveModel != null && liveProvider != null && dreamHash(stream.toString() + json.encodeToString(config.dream) +
                     json.encodeToString(liveProvider.copyProvider()) + json.encodeToString(liveModel) +
-                    if (config.narrativeStateEnabled) ":narrative_state" else "") == signature) { "做梦模型或端点已变化" }
+                    (if (config.narrativeStateEnabled) ":narrative_state" else "") +
+                    (if (captureEpisodeSummary) ":tiered_summary" else "")) == signature) { "做梦模型或端点已变化" }
                 val latest = sourceSnapshot(conversationId)?.takeIf { it.conversation.assistantId.toString() == assistantId }
                     ?: error("来源对话已删除或换助手")
                 range?.positions(latest.messages)
@@ -416,6 +439,10 @@ class SemanticDreamManager(
                     applyMutations(mutations)
                     changed = mutations.size + if (nextState != null) checkNotNull(draft.state).changes.size else 0
                     if (nextState != null) narrativeStore.put(nextState)
+                    if (captureEpisodeSummary && draft.episodeSummary != null && draft.episodeSummary.summary.isNotBlank()) {
+                        val l0Node = createL0SummaryNode(assistantId, conversationId, draft.episodeSummary, window.evidence, now)
+                        summaryStore.put(l0Node)
+                    }
                     if (!plan.stateOnly) {
                         val nextCursor = (if (range == null) window.nextCursor else
                             mergeDreamCoverage(latest.messages, oldCursor, window.evidence)).copy(
@@ -437,6 +464,9 @@ class SemanticDreamManager(
                 committedChanges = changed
             }
             if (!plan.stateOnly) drainEmbedding(assistantId, conversationId)
+            if (captureEpisodeSummary) {
+                runCatching { consolidateSummaryForestLocked(assistantId, conversationId, config) }
+            }
             return SemanticDreamRun("completed", 1, changed)
         } catch (cancel: CancellationException) {
             if (!committed) preserveOrCancel(assistantId, state, "已取消，来源游标未推进")
@@ -517,6 +547,76 @@ class SemanticDreamManager(
 
     private suspend fun scopedMemories(assistantId: String, conversationId: String?) =
         if (conversationId == null) repository.dao.listOfAssistant(assistantId) else repository.list(assistantId, conversationId)
+
+    /** 在持有助手互斥锁期间按阈值自动级联压缩 L0 -> L1 -> L2；任意批次失败不影响已提交的底层节点。 */
+    private suspend fun consolidateSummaryForestLocked(
+        assistantId: String,
+        conversationId: String,
+        settings: SemanticMemorySettings,
+    ): Int {
+        val normalized = settings.normalized()
+        if (!normalized.tieredSummaryEnabled) return 0
+        val modelSettings = settingsStore.awaitLoaded()
+        val stream = modelSettings.assistants.find { it.id.toString() == assistantId }?.compressionMemoryStream ?: false
+        val modelId = normalized.tieredSummaryModelId ?: normalized.dream.modelId ?: modelSettings.chatModelId
+        val model = modelId?.let { modelSettings.findModelById(it) } ?: return 0
+        val providerSetting = model.findProvider(modelSettings.providers)?.takeIf { it.enabled }?.copyProvider() ?: return 0
+
+        var created = 0
+        for (targetLevel in listOf(1, 2)) {
+            val batchSize = if (targetLevel == 1) normalized.tieredSummaryL1BatchSize else normalized.tieredSummaryL2BatchSize
+            repeat(6) {
+                currentCoroutineContext().ensureActive()
+                val view = summaryView(assistantId, conversationId)
+                val batch = planSummaryConsolidationBatch(
+                    view = view,
+                    targetLevel = targetLevel,
+                    batchSize = batchSize,
+                    keepRecentL0 = normalized.tieredSummaryKeepRecentL0,
+                )
+                if (batch.isEmpty()) return@repeat
+                val (systemPrompt, userBody) = buildTieredSummaryConsolidationMessages(targetLevel, batch)
+                val params = TextGenerationParams(
+                    model = model,
+                    temperature = 0.1f,
+                    maxTokens = 900,
+                    reasoningLevel = ReasoningLevel.OFF,
+                    customHeaders = model.customHeaders,
+                    customBody = model.customBodies.withoutMemoryOverrides(),
+                )
+                val response = usageRecorder.wrap(
+                    providerManager.getProviderByType(providerSetting),
+                    UsageTag(UsageSource.MEMORY, Uuid.parse(assistantId), Uuid.parse(conversationId)),
+                ).generateTextComplete(
+                    providerSetting,
+                    listOf(UIMessage.system(systemPrompt), UIMessage.user(userBody)),
+                    params,
+                    stream,
+                )
+                val draft = parseTieredSummaryResponse(response.message.toText())
+                val compressed = createCompressedSummaryNode(
+                    assistantId = assistantId,
+                    conversationId = conversationId,
+                    level = targetLevel,
+                    children = batch,
+                    draft = draft,
+                    createdAt = System.currentTimeMillis(),
+                )
+                var persisted = false
+                conversationRepo.withSourceLock {
+                    val latestConv = conversationRepo.getConversationById(Uuid.parse(conversationId))
+                        ?.takeIf { it.assistantId.toString() == assistantId } ?: return@withSourceLock
+                    val latestView = summaryStore.readView(assistantId, conversationId, latestConv.dreamMessages())
+                    if (batch.all { latestView.intactById[it.id] == true }) {
+                        summaryStore.put(compressed)
+                        persisted = true
+                    }
+                }
+                if (persisted) created++ else return@repeat
+            }
+        }
+        return created
+    }
 
     suspend fun reconcileSources(assistantId: String, conversationId: String? = null) = conversationRepo.withSourceLock {
         val memories = scopedMemories(assistantId, conversationId)

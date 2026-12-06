@@ -131,8 +131,8 @@ class SemanticNarrativeStateTest {
         assertTrue(renderSemanticStateForExtraction(cleared).contains("cleared"))
         val injection = planSemanticStateInjection(SemanticStateView(cleared, history, 0), "", 1000)
         assertTrue(injection.prompt.contains("已解除/撤销"))
-        assertTrue(injection.prompt.contains("已失效旧值：${state.entries.single().value}"))
-        assertFalse(injection.prompt.contains("\"status\":\"active\""))
+        assertTrue(injection.prompt.contains("已失效旧值「${state.entries.single().value}」"))
+        assertFalse(injection.prompt.contains("\"status\""))
         assertEquals(listOf(cleared.entries.single().id), injection.entryIds)
     }
     @Test fun `only four most recent closures are eligible while active cells have priority`() {
@@ -174,10 +174,10 @@ class SemanticNarrativeStateTest {
         val opening = window(turns = 1)
         val state = apply(empty(), opening, add(opening, kind = "promise"))
         val next = window(covered = 1)
-        for (outcome in listOf("done", "cancelled", "failed")) {
+        for ((outcome, label) in listOf("done" to "已完成", "cancelled" to "已取消", "failed" to "已失败")) {
             val closed = apply(state, next, change(state, next, "resolve", null, outcome, "剧情确认结案"))
             assertEquals(closed, selectSemanticStateCheckpoint(assistant, conversation, listOf(closed), history))
-            assertTrue(planSemanticStateInjection(SemanticStateView(closed, history, 0), "", 2000).prompt.contains(outcome))
+            assertTrue(planSemanticStateInjection(SemanticStateView(closed, history, 0), "", 2000).prompt.contains(label))
         }
     }
     @Test fun `stale base and version cannot overwrite this round`() {
@@ -331,5 +331,46 @@ class SemanticNarrativeStateTest {
         val state = first()
         val changed = history.toMutableList().apply { this[0] = this[0].copy(text = "伤势已撤回") }
         reject { planSemanticStateInjection(SemanticStateView(state, changed, 4), "", 1000) }
+    }
+
+    @Test fun `scene tree reachability and four tier character presence shape natural language briefing`() {
+        val opening = window()
+        val state = apply(empty(), opening,
+            SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "scene",
+                subject = "归雁客栈", facet = "地点", value = "城西老客栈", path = listOf("王都", "城西区", "归雁客栈")),
+            SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "scene",
+                subject = "药铺", facet = "地点", value = "街角药铺", path = listOf("王都", "城西区", "药铺")),
+            SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "scene",
+                subject = "当前场景", facet = "当前位置", value = "归雁客栈二楼", location = "归雁客栈二楼",
+                path = listOf("王都", "城西区", "归雁客栈")),
+            SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "scene",
+                subject = "当前场景", facet = "互动局势", value = "两人在灯下核对线索", participants = listOf("林夏", "顾辰")),
+            SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "item",
+                subject = "银钥匙", facet = "物品", value = "可开启地下档案室", owner = "林夏", qty = 1, carried = true),
+            SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "item",
+                subject = "旧铁箱", facet = "物品", value = "装有密信与封印", owner = "顾辰", qty = 1,
+                carried = false, location = "北山古宅"),
+            SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "character",
+                subject = "顾辰", facet = "状态", value = "左肩包扎", important = true, follow = true),
+            SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "character",
+                subject = "陈掌柜", facet = "身份", value = "药铺老板", location = "药铺"),
+            SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "promise",
+                subject = "林夏", facet = "归还钥匙", value = "查完档案室后归还顾辰", subkind = "plan", targetTime = "明晚"),
+        )
+        val view = SemanticStateView(state, history, 2)
+        val injection = planSemanticStateInjection(view, "嗯", 1000, dedicatedStateBudget = 800, hasCoverageGap = true)
+        assertTrue(injection.prompt.contains("其后尚有 2 条较新原文未更新进状态"))
+        assertTrue(injection.prompt.contains("当前地点：归雁客栈二楼"))
+        assertTrue(injection.prompt.contains("在场：林夏、顾辰"))
+        assertTrue(injection.prompt.contains("[物品] 银钥匙 ×1[林夏]（随身）：可开启地下档案室"))
+        assertTrue(injection.prompt.contains("[他处寄存] 旧铁箱 ×1[顾辰]（存:北山古宅）"))
+        assertFalse(injection.prompt.contains("装有密信与封印"))
+        assertTrue(injection.prompt.contains("[核心角色] 顾辰"))
+        assertTrue(injection.prompt.contains("[同区域] 陈掌柜"))
+        assertTrue(injection.prompt.contains("[未结约定]") && injection.prompt.contains("目标时间：明晚"))
+        assertFalse(injection.prompt.contains("\"kind\""))
+        val brief = renderSemanticStateBriefForRerank(view)
+        assertTrue(brief.contains("归雁客栈二楼") && brief.contains("林夏、顾辰"))
+        assertTrue(renderSemanticStateForRewrite(view).contains("银钥匙"))
     }
 }

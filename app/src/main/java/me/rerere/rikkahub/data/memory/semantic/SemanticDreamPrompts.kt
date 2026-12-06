@@ -52,8 +52,10 @@ val DEFAULT_SEMANTIC_CONSOLIDATION_PROMPT = """
 
 fun SemanticDreamSettings.reflectionSystemPrompt(
     narrativeStateEnabled: Boolean = false, stateOnly: Boolean = false, updateState: Boolean = true,
+    tieredSummaryEnabled: Boolean = false,
 ): String {
     val onlyState = narrativeStateEnabled && stateOnly
+    val includeEpisodeSummary = tieredSummaryEnabled && !onlyState
     val task = if (onlyState) {
         STATE_ONLY_TASK + reflectionPrompt.takeIf {
             it.isNotBlank() && it != DEFAULT_SEMANTIC_REFLECTION_PROMPT
@@ -73,6 +75,7 @@ fun SemanticDreamSettings.reflectionSystemPrompt(
                     "continuity 保留下一片理解所需的时间、场景和事件先后，不必逐格复述状态表。"
             })
         }
+        if (includeEpisodeSummary) add(EPISODE_SUMMARY_OUTPUT_REQUIREMENTS)
         val memoryExample = if (onlyState) "[]" else
             """[{"operation":"add","evidence":["e1"],"content":"[剧情节点] 事实经历与我的感受","type":"episodic","importance":0.5,"scope":"role"}]"""
         val stateExample = if (!narrativeStateEnabled) "" else {
@@ -81,8 +84,10 @@ fun SemanticDreamSettings.reflectionSystemPrompt(
             else "[]"
             ""","state":{"baseRevision":"r1","changes":$changes}"""
         }
+        val episodeExample = if (!includeEpisodeSummary) "" else
+            ""","episodeSummary":{"summary":"本片剧情单段客观摘要（保留关键转折、承诺与可观察互动）","timeLabel":"原文明示的剧情时间或留空"}"""
         add("""仅输出一个完整 JSON 对象，以下为最终格式示例，引用和事实以实际输入为准：
-{"changes":$memoryExample,"continuity":null$stateExample}""")
+{"changes":$memoryExample,"continuity":null$stateExample$episodeExample}""")
     }
     return requirements.joinToString("\n\n")
 }
@@ -124,14 +129,37 @@ ids 使用本次输入的 m1/m2… 短标签，每组至少两个实际输入标
 """.trimIndent()
 
 private val NARRATIVE_STATE_OUTPUT_REQUIREMENTS = """
-剧情状态协议：
+剧情状态协议（面向第一人称 RP 的结构化长期事实）：
 state 必须包含 baseRevision 和 changes，baseRevision 逐字复制输入中的短版本标签。旧衔接状态不能冒充完整状态或新证据。
 kind 只允许 character、relationship、item、promise、scene。一条事实一个格子，subject 和 facet 各不超过80字符，value不超过500字符，reason不超过300字符。只记录原文明示或明确改变的状态，不猜姓名、别名、好感数值或未知隐情；不把回忆、闪回、假设和梦境当作当前状态变化。
 subject 必须是剧情中明确的姓名或称谓，不写含混的“我”“你”“用户”“助手”；relationship 的主体必须明确双方。区分已经确认的事实与角色相信、听说或猜测；某人听到或说出秘密不等于其他人物都知情，知情范围必须有原文依据。
 只记录会影响后续互动的持续事实、约定、关键物品和场景约束。普通动作、瞬时表情、无持续影响的过场不填表，不把每条原文都转成状态格。
-左腕伤势、右腿伤势分别成格；物品归属与数量分别成格。省略某格表示保留原值，不表示清空。用原状态的短标签与 version 修改格子，不新增近似别名来绕过版本。
-operation 只允许 set、clear、resolve、reopen。新格用 set，并提供 kind、subject、facet、value，不能提供 targetId/expectedVersion，不能直接结案。修改已有格必须提供状态格标签 targetId 和 expectedVersion；set 只需更新该格 value，不重复 kind/subject/facet。clear 明确撤销该格，必须有新证据和理由。
-promise 初始为 open；改期用 set 更新同一格；resolve 只用于已有 open 承诺，outcome 只能 done、cancelled、failed，必须有本片新证据和 reason。reopen 只在新的剧情明确重新开启已结案承诺时使用，必须有新证据和 reason，不因时间经过或重新提及就复活旧承诺。
+
+分类结构规范（可选扩展字段无变化则省略，省略=保留旧值）：
+- scene（场景树与互动局势）：
+  1) 当前位置：subject="当前场景", facet="当前位置", value/location 写当前细化地点, path 写由粗到细地理路径数组（如["城西区","归雁客栈"]）；在途写在途，不把目的地当到达。
+  2) 互动局势：subject="当前场景", facet="互动局势", value 写当前局面一句话, participants 写明确在场的人物名数组；场景落幕可 clear。
+  3) 已知地点节点：subject 写地点名, facet="地点", path 写完整层级路径, value 写稳定客观特征（建点宽描述严，不写临时天气或单次遭遇）；查明归属时 set 更新 path 补层级。
+- item（关键物品，严格准入）：
+  只记有剧情/情感/功能价值且已实际获取并保留或专门存放的物品；不记当前穿戴衣物（写人物着装）和普通食物。
+  subject 写物品名, facet 写"物品", value 写识别/功能/可用状态/必要来源；owner 写明确持有者姓名；qty 写已知剩余总数量（数不清按包装记 1 份，部分消耗写剩余总量，严禁对【近期已结算物品快照】重复扣减）；carried 默认随身 true，明确寄存某处填 false 且 location 复用已知地名；完全耗尽或转出用 clear 并写理由。
+- promise（计划/约定与悬念，严格准入）：
+  必须跨得过当前场景且说话人当真（过滤敷衍客套和一两回合内兑现的小事）。subkind 填 "plan"（计划/承诺）或 "suspense"（未揭晓悬念），owner 可写主要责任方，targetTime 写原文明示的故事内期限（不猜绝对日期）。
+  promise 初始为 open；改期/暂缓用 set 更新同一格并保留仍有效条款；resolve 只用于已有 open 项，outcome 只能 done、cancelled、failed，必须有本片新证据和 reason；reopen 只在新剧情明确重启已结案项时使用，不因时间经过或重提自动复活。
+- character（人物档案与即时状态分开）与 relationship（稳定关系）：
+  档案层（性别/年龄/身份/固定外貌）高门槛、少变更；即时层（着装、左腕伤势/右腿伤势等各自独立成格）随明确变化刷新。未解除旧伤不因未提及、离场或时间流逝清空。可填 location（所在地，离场去向不明填""）、follow（随行同伴填 true，离队显式填 false）、important（核心主演填 true）。
+  relationship 仅在明确说出、明确约定或无歧义客观事件时质变，单次争吵冷战不算。
+
+操作协议：
+operation 只允许 set、clear、resolve、reopen。新格用 set，并提供 kind、subject、facet、value，不能提供 targetId/expectedVersion，不能直接结案。修改已有格必须提供状态格标签 targetId 和 expectedVersion；set 只需更新变动字段（省略未变字段即保留旧值），不重复 kind/subject/facet。clear 明确撤销该格，必须有新证据和理由。
 每个 state.change 必须引用本窗口的新证据标签，不能引用旧格来源、重叠原文或理解材料。一个片段内同格多次改变时，只输出该片最终变化一条，引用支持最终值的新证据；禁止重复 targetId 或重复同一 kind+subject+facet。最多保留200格，完整状态不得超过60000字符；不要为迎合上限删除旧格。
-state.change 只允许 operation、evidence、targetId、expectedVersion、kind、subject、facet、value、outcome、reason，未用字段省略；不输出其他字段、工具调用、SQL或任意 JSON 路径。没有状态变化时 state.changes=[]，仍返回 state 和 baseRevision。
+state.change 只允许 operation、evidence、targetId、expectedVersion、kind、subject、facet、value、outcome、reason、owner、qty、carried、location、path、follow、important、participants、targetTime、subkind，未用字段省略；不输出其他字段、工具调用、SQL或任意 JSON 路径。没有状态变化时 state.changes=[]，仍返回 state 和 baseRevision。
+""".trimIndent()
+
+private val EPISODE_SUMMARY_OUTPUT_REQUIREMENTS = """
+本片分级摘要（L0 叶子摘要，仅当已开启分级摘要时输出 episodeSummary）：
+- episodeSummary 为 {"summary":"...","timeLabel":"..."}；若本片全为无剧情价值的寒暄或测试，可设为 null。
+- summary 为单段自然短句（建议 100—280 字，不超过 2000 字），不换行、不加列表标题；按时间先后记录本片关键事件、决定、转折、结果以及可观察的关系互动（靠近、照顾、称呼变化、争执、和好、承诺或拒绝，可保留 1—2 句关键短原话），不擅自推导内心结论，不写抒情收尾。
+- 与结构化状态职责分离：不逐件罗列背包物品清单或场景地图，只记推动剧情的变化；沿用角色明确姓名/称呼，不写“用户/助手/玩家”。
+- timeLabel 只填原文明示的剧情时间点或范围（如“入夜”“次日清晨”），严禁把消息发送日期冒充剧情日期；原文未提则留空 ""。
 """.trimIndent()

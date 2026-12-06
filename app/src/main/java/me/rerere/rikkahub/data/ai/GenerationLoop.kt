@@ -53,6 +53,7 @@ import me.rerere.rikkahub.data.memory.semantic.SemanticMemorySettings
 import me.rerere.rikkahub.data.memory.semantic.SemanticRecallResult
 import me.rerere.rikkahub.data.memory.semantic.SemanticJevAssist
 import me.rerere.rikkahub.data.memory.semantic.SemanticNarrativeStateStore
+import me.rerere.rikkahub.data.memory.semantic.SemanticQueryPlan
 import me.rerere.rikkahub.data.memory.semantic.SemanticQueryPlanner
 import me.rerere.rikkahub.data.memory.semantic.SemanticStateView
 import me.rerere.rikkahub.data.memory.semantic.SemanticStateInjection
@@ -61,9 +62,9 @@ import me.rerere.rikkahub.data.memory.semantic.auditSemanticNarrativeState
 import me.rerere.rikkahub.data.memory.semantic.finalizeSemanticNarrativeRequest
 import me.rerere.rikkahub.data.memory.semantic.planSemanticNarrativeRequest
 import me.rerere.rikkahub.data.memory.semantic.planSemanticStateInjection
+import me.rerere.rikkahub.data.memory.semantic.renderSemanticStateBriefForRerank
+import me.rerere.rikkahub.data.memory.semantic.renderSemanticStateForRewrite
 import me.rerere.rikkahub.data.memory.semantic.semanticStatePrefixHash
-import me.rerere.rikkahub.data.memory.semantic.semanticStateTailVisible
-import me.rerere.rikkahub.data.memory.semantic.semanticStateQueryTailVisible
 import me.rerere.rikkahub.data.memory.semantic.inspectSemanticNarrativeAttempt
 import me.rerere.rikkahub.data.memory.semantic.semanticContextExcerpt
 import me.rerere.rikkahub.data.memory.semantic.recordSemanticInjectionSafely
@@ -82,6 +83,11 @@ import me.rerere.rikkahub.data.memory.semantic.readSemanticSourceRequestWindow
 import me.rerere.rikkahub.data.memory.semantic.semanticSourceRequestBoundary
 import me.rerere.rikkahub.data.memory.semantic.SemanticSourceRequestValidity
 import me.rerere.rikkahub.data.memory.semantic.semanticSourceSummaryFallback
+import me.rerere.rikkahub.data.memory.semantic.SemanticSummaryForestStore
+import me.rerere.rikkahub.data.memory.semantic.SemanticSummaryInjection
+import me.rerere.rikkahub.data.memory.semantic.SemanticSummaryNode
+import me.rerere.rikkahub.data.memory.semantic.planTieredSummaryInjection
+import me.rerere.rikkahub.data.memory.semantic.injectTieredSummaryPrompt
 import me.rerere.rikkahub.data.ai.tools.truncateForToolResult
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
 import me.rerere.rikkahub.data.datastore.Settings
@@ -159,6 +165,7 @@ class GenerationLoop(
     private val queryPlanner: SemanticQueryPlanner,
     private val usageRecorder: UsageRecorder,
 ) {
+    private val semanticSummaryStore = SemanticSummaryForestStore(semanticMemoryRepo)
     fun generateText(
         settings: Settings,
         model: Model,
@@ -397,8 +404,9 @@ class GenerationLoop(
     var semanticRecall: SemanticRecallResult? = null
     var semanticBaselineRevision: String? = null
     var semanticState: SemanticStateView? = null
+    var semanticTieredSummary: SemanticSummaryInjection? = null
     var semanticPlannerAttempted = false
-    var semanticPlannedQueries = emptyList<String>()
+    var semanticQueryPlan = SemanticQueryPlan(status = "disabled")
     var semanticPlanningRevision: String? = null
     var semanticStateReadFailed = false
     var semanticPreparationStale = false
@@ -430,6 +438,46 @@ class GenerationLoop(
             null
         }
     }
+    suspend fun readFrozenTieredSummary(config: SemanticMemorySettings): SemanticSummaryInjection? {
+        if (!config.enabled || !config.tieredSummaryEnabled || conversationId == null) return null
+        return try {
+            val normalized = config.normalized()
+            val (nodes, summaryMessages) = conversationRepo.withSourceLock {
+                val window = readSemanticSourceRequestWindow(frozenSemanticSourceRevision, semanticBoundaryId,
+                    semanticBoundaryMessage?.role?.name?.lowercase(), semanticBoundaryMessage?.toText(),
+                    conversationRepo::sourceRevision) {
+                    conversationRepo.getConversationById(conversationId)
+                        ?.takeIf { it.assistantId == assistant.id }?.dreamMessages().orEmpty()
+                }
+                if (window.messages.isEmpty()) emptyList<SemanticSummaryNode>() to emptyList()
+                else semanticSummaryStore.readNodes(assistant.id.toString(), conversationId.toString()) to window.messages
+            }
+            if (nodes.isEmpty() || summaryMessages.isEmpty()) return null
+            val limitedChat = messages.limitContext(assistant.contextMessageLimit)
+            val activeIds = limitedChat.filterNot { it.isSynthetic || it.isContextCheckpoint }
+                .map { it.id.toString() }.toSet()
+            val lastCheckpointIdx = messages.indexOfLast { it.isContextCheckpoint }
+            val minEligiblePos = if (lastCheckpointIdx < 0) 0 else {
+                val firstAfterCheckpointId = messages.drop(lastCheckpointIdx + 1)
+                    .firstOrNull { !it.isSynthetic && !it.isContextCheckpoint }?.id?.toString()
+                if (firstAfterCheckpointId == null) summaryMessages.size
+                else summaryMessages.indexOfFirst { it.messageId == firstAfterCheckpointId }
+                    .let { if (it < 0) 0 else it }
+            }
+            planTieredSummaryInjection(
+                nodes = nodes,
+                messages = summaryMessages,
+                activeWindowMessageIds = activeIds,
+                tokenBudget = normalized.tieredSummaryTokenBudget,
+                minEligiblePosition = minEligiblePos,
+            ).takeIf { it.prompt.isNotBlank() }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            Log.w(TAG, "tiered_summary_read_failed=1")
+            null
+        }
+    }
     suspend fun currentSemanticBaselineRevision(config: SemanticMemorySettings): String = semanticInput.cacheKey(
         semanticMemoryRepo.recallRevision(assistant.id.toString(), requireNotNull(conversationId).toString(), config),
         if (config.dream.jevEnabled && config.dream.jevRecall) semanticJevAssist.configurationRevision(config.dream) else "",
@@ -445,7 +493,8 @@ class GenerationLoop(
             state?.let { semanticStatePrefixHash(it.messages, it.messages.size) }.orEmpty(),
             if (config.narrativeStateEnabled || config.queryPlanningEnabled)
                 conversationRepo.sourceRevision().toString() else "",
-            if (config.queryPlanningEnabled) semanticInput.historySummary else "")
+            if (config.queryPlanningEnabled) semanticInput.historySummary else "",
+            if (config.queryPlanningEnabled) semanticInput.rewriteTurns.joinToString("\n") { "${it.role}:${it.text}" } else "")
         return dependency.joinToString("") { "${it.length}:$it" }
     }
     suspend fun baselineSemanticRecall(config: SemanticMemorySettings): SemanticPreparedRecall? {
@@ -454,7 +503,8 @@ class GenerationLoop(
             val recalled = semanticMemoryRepo.recall(assistant.id.toString(), conversationId.toString(),
                 semanticInput.retrievalQuery, config, previousAssistantMessage = semanticInput.previousAssistantMessage)
             semanticJevAssist.rerankRecall(assistant.id.toString(), conversationId.toString(),
-                semanticInput.currentUserMessage, semanticInput.recentContext, config, recalled)
+                semanticInput.currentUserMessage, semanticInput.recentContext, config, recalled,
+                stateBrief = renderSemanticStateBriefForRerank(semanticState))
         })
     }
     for (stepIndex in 0 until maxSteps) {
@@ -487,23 +537,19 @@ class GenerationLoop(
                     val revision = currentSemanticRevision(semanticConfig)
                     if (revision != semanticRevision) {
                         semanticState = readFrozenSemanticState(semanticConfig)
-                        if (semanticPlanningRevision != revision) semanticPlannedQueries = emptyList()
+                        semanticTieredSummary = readFrozenTieredSummary(semanticConfig)
+                        if (semanticPlanningRevision != revision) semanticQueryPlan = SemanticQueryPlan(status = "disabled")
                         if (semanticConfig.queryPlanningEnabled && !semanticPlannerAttempted &&
-                            semanticInput.retrievalQuery.isNotBlank()) {
+                            semanticInput.rewriteTurns.isNotEmpty()) {
                             semanticPlannerAttempted = true
-                            // 规划缺口只以规划器真正收到的有界正文核验，与最终请求校验分开。
-                            val plannerState = semanticState?.takeIf {
-                                semanticStateQueryTailVisible(it, semanticInput.retrievalQuery, semanticInput.recentContext)
-                            }?.let {
-                                planSemanticStateInjection(it, semanticContextExcerpt(
-                                    semanticInput.recentContext + "\n" + semanticInput.retrievalQuery, 2400),
-                                    // 状态文本最多1000估算token，确保planner的4000字符界内不截断行。
-                                    semanticConfig.dream.normalized().injectionTokenBudget.coerceAtMost(2500)).prompt
-                            }.orEmpty()
-                            semanticPlannedQueries = queryPlanner.plan(assistant.id.toString(), conversationId.toString(),
-                                current = semanticInput.retrievalQuery, recent = semanticInput.recentContext,
-                                history = semanticInput.historySummary, stateText = plannerState,
-                                settings = semanticConfig).queries
+                            val plannerState = renderSemanticStateForRewrite(semanticState)
+                            semanticQueryPlan = queryPlanner.plan(assistant.id.toString(), conversationId.toString(),
+                                turns = semanticInput.rewriteTurns,
+                                history = semanticInput.historySummary.ifBlank {
+                                    semanticTieredSummary?.prompt.orEmpty().take(1500)
+                                },
+                                stateText = plannerState,
+                                settings = semanticConfig, currentUserMessage = semanticInput.currentUserMessage)
                             semanticPlanningRevision = revision
                         }
                         semanticRecall = if (semanticInput.retrievalQuery.isBlank()) null else {
@@ -511,10 +557,12 @@ class GenerationLoop(
                             val recalled = semanticMemoryRepo.recall(assistant.id.toString(), conversationId.toString(),
                                 semanticInput.retrievalQuery, semanticConfig,
                                 previousAssistantMessage = semanticInput.previousAssistantMessage,
-                                plannedQueries = semanticPlannedQueries)
-                            val reranked = semanticJevAssist.rerankRecall(assistant.id.toString(), conversationId.toString(), semanticInput.currentUserMessage,
-                                semanticInput.recentContext,
-                                semanticConfig, recalled)
+                                plannedQueries = semanticQueryPlan.queries)
+                            val reranked = semanticJevAssist.rerankRecall(assistant.id.toString(), conversationId.toString(),
+                                semanticInput.currentUserMessage, semanticInput.recentContext,
+                                semanticConfig, recalled,
+                                rewrittenIntent = semanticQueryPlan.intent.ifBlank { semanticQueryPlan.queries.firstOrNull().orEmpty() },
+                                stateBrief = renderSemanticStateBriefForRerank(semanticState))
                             reranked
                         }
                         semanticRevision = revision
@@ -524,6 +572,7 @@ class GenerationLoop(
                     semanticRevision = null
                     semanticRecall = null
                     semanticState = null
+                    semanticTieredSummary = null
                     semanticBaselineRevision = null
                 }
                 // Embedding 等待期间的模式/配置变化不能把旧召回带入本次请求。
@@ -532,6 +581,7 @@ class GenerationLoop(
                     semanticRevision = null
                     semanticRecall = null
                     semanticState = null
+                    semanticTieredSummary = null
                     semanticBaselineRevision = null
                     requestAssistant = assistant.copy(semanticMemory = latestConfig)
                     toolsInternal = toolsInternal.filterNot { it.name.startsWith("memory_") || it.name == "memory_tool" } +
@@ -552,7 +602,7 @@ class GenerationLoop(
                         semanticBaselineRevision = null
                         if (latestConfig.narrativeStateEnabled || latestConfig.queryPlanningEnabled) {
                             semanticPreparationStale = true
-                            semanticPlannedQueries = emptyList()
+                            semanticQueryPlan = SemanticQueryPlan(status = "disabled")
                             val fallback = baselineSemanticRecall(latestConfig)
                             semanticBaselineRevision = fallback?.revision
                             semanticRecall = fallback?.result
@@ -612,9 +662,10 @@ class GenerationLoop(
                     semanticRevision = semanticBaselineRevision,
                     semanticRecallRevision = ::currentSemanticBaselineRevision,
                     semanticState = semanticState,
+                    semanticTieredSummary = semanticTieredSummary,
                     semanticPreparationRevision = semanticRevision,
                     semanticPreparationRevisionReader = ::currentSemanticRevision,
-                    semanticUsesPlannedQueries = semanticPlannedQueries.isNotEmpty(),
+                    semanticUsesPlannedQueries = semanticQueryPlan.queries.isNotEmpty() || semanticQueryPlan.intent.isNotBlank(),
                     semanticBaselineFallback = { baselineSemanticRecall(latestConfig) },
                     semanticStateReadFailed = semanticStateReadFailed,
                     semanticPreparationStale = semanticPreparationStale,
@@ -883,6 +934,7 @@ class GenerationLoop(
         semanticBoundaryRole: String? = null,
         semanticBoundaryText: String? = null,
         semanticState: SemanticStateView? = null,
+        semanticTieredSummary: SemanticSummaryInjection? = null,
         semanticPreparationRevision: String? = null,
         semanticPreparationRevisionReader: (suspend (SemanticMemorySettings) -> String)? = null,
         semanticUsesPlannedQueries: Boolean = false,
@@ -1162,6 +1214,12 @@ class GenerationLoop(
             } else {
                 base
             }
+        }.let { base ->
+            if (assistant.semanticMemory.enabled && assistant.semanticMemory.tieredSummaryEnabled) {
+                injectTieredSummaryPrompt(base, semanticTieredSummary?.prompt.orEmpty(), limitedChat.size)
+            } else {
+                base
+            }
         }
         // 只缓存召回；每次工具续轮从来源锁内重新读取当前分支，并受冻结请求上界约束。
         var semanticSourceRevision: Long? = null
@@ -1182,7 +1240,14 @@ class GenerationLoop(
         var selectedSemanticRecall = semanticRecall
         var expectedSemanticRevision = semanticRevision
         var activeSemanticState = semanticState?.let {
-            planSemanticStateInjection(it, semanticStateQuery, assistant.semanticMemory.dream.normalized().injectionTokenBudget)
+            val normalizedSemantic = assistant.semanticMemory.normalized()
+            planSemanticStateInjection(
+                view = it,
+                query = semanticStateQuery,
+                totalTokenBudget = normalizedSemantic.dream.injectionTokenBudget,
+                dedicatedStateBudget = normalizedSemantic.narrativeStateTokenBudget,
+                hasCoverageGap = it.pendingMessages > 0,
+            )
         }?.takeIf { it.prompt.isNotBlank() }
         var usesPlannedQueries = semanticUsesPlannedQueries
         val emptyRecall = SemanticRecallResult(emptyList(), 0, 0, emptyMap(), emptyList(), 0, "")

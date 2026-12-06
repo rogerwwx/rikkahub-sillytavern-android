@@ -3,7 +3,10 @@ package me.rerere.rikkahub.data.memory.semantic
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
 import me.rerere.rikkahub.data.ai.context.estimateTextTokens
 
@@ -13,6 +16,17 @@ data class SemanticStateEntry(
     val status: String = if (kind == "promise") "open" else "active",
     val reason: String = "", val version: Int = 1,
     val sources: List<DreamSource>, val lastPosition: Int,
+    // 柏宝书式结构化扩展字段（均带默认值，100% 兼容既有 schemaVersion=1 检查点）
+    val owner: String = "",
+    val qty: Int? = null,
+    val carried: Boolean? = null,
+    val location: String = "",
+    val path: List<String> = emptyList(),
+    val follow: Boolean? = null,
+    val important: Boolean = false,
+    val participants: List<String> = emptyList(),
+    val targetTime: String = "",
+    val subkind: String = "",
 )
 
 @Serializable
@@ -20,6 +34,9 @@ data class SemanticStateChange(
     val operation: String, val evidence: List<String>, val targetId: String? = null,
     val expectedVersion: Int? = null, val kind: String? = null, val subject: String? = null,
     val facet: String? = null, val value: String? = null, val outcome: String? = null, val reason: String? = null,
+    val owner: String? = null, val qty: Int? = null, val carried: Boolean? = null, val location: String? = null,
+    val path: List<String>? = null, val follow: Boolean? = null, val important: Boolean? = null,
+    val participants: List<String>? = null, val targetTime: String? = null, val subkind: String? = null,
 )
 
 @Serializable
@@ -40,8 +57,23 @@ data class SemanticStateInjection(
 )
 
 internal val semanticStateJson = Json { ignoreUnknownKeys = false; encodeDefaults = true }
+private val semanticCompactJson = Json { ignoreUnknownKeys = false; encodeDefaults = false }
 private val stateKinds = setOf("character", "relationship", "item", "promise", "scene")
 private val promiseOutcomes = setOf("done", "cancelled", "failed")
+private val promiseSubkinds = setOf("", "plan", "suspense")
+private val extendedDefaultKeys = mapOf(
+    "owner" to JsonPrimitive(""),
+    "qty" to JsonNull,
+    "carried" to JsonNull,
+    "location" to JsonPrimitive(""),
+    "path" to JsonArray(emptyList()),
+    "follow" to JsonNull,
+    "important" to JsonPrimitive(false),
+    "participants" to JsonArray(emptyList()),
+    "targetTime" to JsonPrimitive(""),
+    "subkind" to JsonPrimitive(""),
+)
+
 private fun stateFrame(parts: List<String>): String = parts.joinToString("") { "${it.length}:$it" }
 private fun stateEntryId(kind: String, subject: String, facet: String) =
     dreamHash(stateFrame(listOf("narrative_state_entry_v1", kind, subject, facet)))
@@ -53,10 +85,15 @@ private fun normalizedState(checkpoint: SemanticStateCheckpoint) = checkpoint.co
     entries = checkpoint.entries.sortedBy { it.id }.map { it.copy(sources = it.sources.sortedWith(sourceOrder)) },
 )
 
-/** 哈希只覆盖规范化载荷；revision 自身不参加计算。 */
+/** 哈希只覆盖规范化载荷；扩展字段为默认值时省略，使旧版检查点 revision 保持逐位兼容。 */
 private fun stateRevision(checkpoint: SemanticStateCheckpoint): String {
     val payload = semanticStateJson.encodeToJsonElement(normalizedState(checkpoint)) as JsonObject
-    return dreamHash(JsonObject(payload.filterKeys { it != "revision" }).toString())
+    val canonicalEntries = (payload["entries"] as JsonArray).map { element ->
+        val obj = element as JsonObject
+        JsonObject(obj.filter { (k, v) -> extendedDefaultKeys[k] != v })
+    }
+    val canonical = JsonObject(payload.filterKeys { it != "revision" } + ("entries" to JsonArray(canonicalEntries)))
+    return dreamHash(canonical.toString())
 }
 
 private fun finishState(checkpoint: SemanticStateCheckpoint): SemanticStateCheckpoint =
@@ -121,6 +158,17 @@ internal fun validateSemanticStateCheckpoint(checkpoint: SemanticStateCheckpoint
             "状态值为空、未规范化或超过 500 字符"
         }
         require(entry.reason.length <= 300 && entry.reason == entry.reason.trim()) { "状态理由未规范化或超过 300 字符" }
+        require(entry.owner.length <= 80 && entry.owner == entry.owner.trim()) { "状态归属超过 80 字符或未规范化" }
+        require(entry.qty == null || entry.qty >= 0) { "物品数量不能为负数" }
+        require(entry.location.length <= 120 && entry.location == entry.location.trim()) { "状态地点超过 120 字符或未规范化" }
+        require(entry.path.size <= 8 && entry.path.all { it.isNotBlank() && it.length <= 80 && it == it.trim() }) {
+            "场景路径层级无效"
+        }
+        require(entry.participants.size <= 24 && entry.participants.all { it.isNotBlank() && it.length <= 80 && it == it.trim() }) {
+            "在场名单无效"
+        }
+        require(entry.targetTime.length <= 80 && entry.targetTime == entry.targetTime.trim()) { "目标时间超过 80 字符" }
+        require(entry.subkind in promiseSubkinds) { "计划子类型无效" }
         require(entry.id == stateEntryId(entry.kind, entry.subject, entry.facet)) { "状态格子身份与键不匹配" }
         require(entry.version > 0) { "状态格子版本无效" }
         val statuses = if (entry.kind == "promise") promiseOutcomes + setOf("open", "cleared") else setOf("active", "cleared")
@@ -189,6 +237,9 @@ fun semanticStateWindow(
     return DreamWindow(evidence, "", transcript, DreamCursor(processed = evidence), selected.size)
 }
 
+private fun cleanStringList(items: List<String>?): List<String>? =
+    items?.map { it.trim() }?.filter { it.isNotBlank() }?.distinct()
+
 fun planSemanticStateChanges(
     before: SemanticStateCheckpoint, draft: SemanticStateDraft, window: DreamWindow, messages: List<DreamMessage>,
 ): SemanticStateCheckpoint {
@@ -212,18 +263,40 @@ fun planSemanticStateChanges(
         val old = change.targetId?.let { rows[it] ?: throw IllegalArgumentException("状态目标不存在") }
         val reason = change.reason?.trim()
         require(reason == null || reason.length <= 300) { "状态理由超过 300 字符" }
+        val owner = change.owner?.trim()
+        val location = change.location?.trim()
+        val path = cleanStringList(change.path)
+        val participants = cleanStringList(change.participants)
+        val targetTime = change.targetTime?.trim()
+        val subkind = change.subkind?.trim()
         if (old == null) {
             require(change.operation == "set" && change.targetId == null && change.expectedVersion == null &&
                 change.outcome == null) { "新状态只能 set，不能直接结案或伪造目标版本" }
             val kind = requireNotNull(change.kind) { "新增状态缺少类型" }
             val subject = requireNotNull(change.subject) { "新增状态缺少主体" }.trim()
             val facet = requireNotNull(change.facet) { "新增状态缺少字段" }.trim()
-            val value = requireNotNull(change.value) { "新增状态缺少值" }.trim()
+            val rawValue = change.value?.trim()
+            // 场景树建点宽、描述严：仅给 path 时允许默认简洁标签，其他类型必须给非空 value。
+            val value = if (rawValue.isNullOrBlank() && kind == "scene" && !path.isNullOrEmpty()) path.last()
+            else requireNotNull(rawValue?.takeIf { it.isNotBlank() }) { "新增状态缺少值" }
             val id = stateEntryId(kind, subject, facet)
             require(id !in rows && touched.add(id)) { "相同格子已存在，必须引用目标和版本" }
-            rows[id] = SemanticStateEntry(id, kind, subject, facet, value,
-                status = if (kind == "promise") "open" else "active", reason = reason.orEmpty(),
-                sources = evidence, lastPosition = evidence.last().position)
+            rows[id] = SemanticStateEntry(
+                id = id, kind = kind, subject = subject, facet = facet, value = value,
+                status = if (kind == "promise") "open" else "active",
+                reason = reason.orEmpty(),
+                sources = evidence, lastPosition = evidence.last().position,
+                owner = owner.orEmpty(),
+                qty = change.qty,
+                carried = change.carried,
+                location = location.orEmpty(),
+                path = path.orEmpty(),
+                follow = change.follow,
+                important = change.important ?: false,
+                participants = participants.orEmpty(),
+                targetTime = targetTime.orEmpty(),
+                subkind = subkind.orEmpty(),
+            )
         } else {
             require(change.expectedVersion == old.version && old.version < Int.MAX_VALUE) { "状态目标版本不一致或已达到上限" }
             require(touched.add(old.id)) { "同一轮不能重复修改同一个状态格子" }
@@ -234,8 +307,25 @@ fun planSemanticStateChanges(
                 "set" -> {
                     require(change.outcome == null) { "set 不接受结案结果" }
                     require(old.kind != "promise" || old.status == "open") { "已结案或清除的承诺必须显式 reopen" }
-                    old.copy(value = requireNotNull(change.value) { "set 缺少状态值" }.trim(),
-                        status = if (old.kind == "promise") "open" else "active")
+                    val hasTypedUpdate = owner != null || change.qty != null || change.carried != null ||
+                        location != null || path != null || change.follow != null || change.important != null ||
+                        participants != null || targetTime != null || subkind != null
+                    val nextValue = change.value?.trim() ?: if (hasTypedUpdate) old.value
+                        else throw IllegalArgumentException("set 缺少状态值")
+                    old.copy(
+                        value = nextValue,
+                        status = if (old.kind == "promise") "open" else "active",
+                        owner = owner ?: old.owner,
+                        qty = change.qty ?: old.qty,
+                        carried = change.carried ?: old.carried,
+                        location = location ?: old.location,
+                        path = path ?: old.path,
+                        follow = change.follow ?: old.follow,
+                        important = change.important ?: old.important,
+                        participants = participants ?: old.participants,
+                        targetTime = targetTime ?: old.targetTime,
+                        subkind = subkind ?: old.subkind,
+                    )
                 }
                 "clear" -> {
                     require(change.value == null && change.outcome == null && old.status != "cleared" &&
@@ -268,13 +358,41 @@ fun renderSemanticStateForExtraction(
 ): String {
     validateSemanticStateCheckpoint(checkpoint)
     val table = StateExtractionTable(baseRevision, checkpoint.coveredCount, checkpoint.entries.map { entry ->
-        StateExtractionRow(referenceId(entry.id), entry.version, entry.kind, entry.subject, entry.facet,
-            entry.value, entry.status, entry.reason)
+        StateExtractionRow(
+            id = referenceId(entry.id), version = entry.version, kind = entry.kind,
+            subject = entry.subject, facet = entry.facet, value = entry.value,
+            status = entry.status, reason = entry.reason,
+            owner = entry.owner.takeIf { it.isNotBlank() },
+            qty = entry.qty,
+            carried = entry.carried,
+            location = entry.location.takeIf { it.isNotBlank() },
+            path = entry.path.takeIf { it.isNotEmpty() },
+            follow = entry.follow,
+            important = entry.important.takeIf { it },
+            participants = entry.participants.takeIf { it.isNotEmpty() },
+            targetTime = entry.targetTime.takeIf { it.isNotBlank() },
+            subkind = entry.subkind.takeIf { it.isNotBlank() },
+        )
     })
-    return "已验证状态；只记录持续的关键约束，不记录一过性动作；主体使用全名，保留观点所属人物；" +
-        "角色的猜测或信念不能改写成客观事实。每个字段只表示一个事实，例如左右伤势分别记录。" +
-        "更新必须引用本片新证据，旧状态不作新证据。\n" +
-        semanticStateJson.encodeToString(table)
+    val recentItemLog = checkpoint.entries
+        .filter { it.kind == "item" }
+        .sortedByDescending { it.lastPosition }
+        .take(6)
+        .map { item ->
+            val qty = item.qty?.let { "×$it" }.orEmpty()
+            val status = if (item.status == "cleared") "已耗尽/转出(${item.reason})" else "现存$qty"
+            "- ${item.subject}：$status（截至第${item.lastPosition + 1}条原文，切勿重复扣减）"
+        }
+    return buildString {
+        append("已验证状态；只记录持续的关键约束，不记录一过性动作；主体使用全名，保留观点所属人物；")
+        append("角色的猜测或信念不能改写成客观事实。每个字段只表示一个事实，例如左右伤势分别记录。")
+        append("更新必须引用本片新证据，旧状态不作新证据。\n")
+        append(semanticCompactJson.encodeToString(table))
+        if (recentItemLog.isNotEmpty()) {
+            append("\n【近期已结算物品快照（已生效，切勿重复结算）】\n")
+            append(recentItemLog.joinToString("\n"))
+        }
+    }
 }
 
 @Serializable
@@ -286,58 +404,277 @@ private data class StateExtractionTable(
 private data class StateExtractionRow(
     val id: String, val version: Int, val kind: String, val subject: String, val facet: String,
     val value: String, val status: String, val reason: String,
+    val owner: String? = null, val qty: Int? = null, val carried: Boolean? = null,
+    val location: String? = null, val path: List<String>? = null, val follow: Boolean? = null,
+    val important: Boolean? = null, val participants: List<String>? = null,
+    val targetTime: String? = null, val subkind: String? = null,
 )
 
-/** 逐字提及优先，随后按持续约束类别和来源位置排序，不推断别名或关系。 */
+// ==================== 柏宝书式场景树可达与人物在场分档 ====================
+
+private fun normLoc(raw: String): String = raw.trim().lowercase()
+
+internal data class ResolvedSceneContext(
+    val currentLocation: String,
+    val currentPath: List<String>,
+    val focusEntry: SemanticStateEntry?,
+    val locationEntry: SemanticStateEntry?,
+    val knownSceneNodes: List<SemanticStateEntry>,
+)
+
+internal fun resolveSceneContext(activeEntries: List<SemanticStateEntry>): ResolvedSceneContext {
+    val scenes = activeEntries.filter { it.kind == "scene" }
+    val locationEntry = scenes.filter {
+        it.facet in setOf("当前位置", "当前地点", "所在地点") || it.subject == "当前场景" && it.facet != "互动局势"
+    }.maxByOrNull { it.lastPosition }
+    val focusEntry = scenes.filter { it.facet in setOf("互动局势", "当前局势", "局面") }
+        .maxByOrNull { it.lastPosition }
+    val knownNodes = scenes.filter { it.id != locationEntry?.id && it.id != focusEntry?.id }
+    val currentLoc = locationEntry?.let { it.location.ifBlank { it.value } }.orEmpty()
+    val explicitPath = locationEntry?.path.orEmpty()
+    val resolvedPath = when {
+        explicitPath.isNotEmpty() -> explicitPath
+        currentLoc.isNotBlank() -> knownNodes.firstOrNull { node ->
+            val last = node.path.lastOrNull() ?: node.subject
+            normLoc(last) == normLoc(currentLoc) || normLoc(currentLoc).contains(normLoc(last))
+        }?.path?.takeIf { it.isNotEmpty() } ?: listOf(currentLoc)
+        else -> emptyList()
+    }
+    return ResolvedSceneContext(currentLoc, resolvedPath, focusEntry, locationEntry, knownNodes)
+}
+
+/** 物品是否可达：随身(carried != false) 或 存放地点落在当前地点及其祖先链。 */
+internal fun isSemanticItemReachable(
+    item: SemanticStateEntry,
+    currentPath: List<String>,
+    currentLocation: String,
+    knownScenes: List<SemanticStateEntry>,
+): Boolean {
+    if (item.carried != false) return true
+    val stored = normLoc(item.location)
+    if (stored.isBlank()) return false
+    val currentNorms = buildSet {
+        if (currentLocation.isNotBlank()) add(normLoc(currentLocation))
+        currentPath.forEach { add(normLoc(it)) }
+    }
+    if (currentNorms.isEmpty()) return false
+    if (stored in currentNorms || currentNorms.any { it.contains(stored) || stored.contains(it) }) return true
+    val matchedScene = knownScenes.firstOrNull { node ->
+        val tail = node.path.lastOrNull() ?: node.subject
+        normLoc(tail) == stored || normLoc(node.subject) == stored
+    }
+    val itemPath = matchedScene?.path.orEmpty().map(::normLoc)
+    if (itemPath.isNotEmpty() && currentPath.size >= itemPath.size) {
+        val currentNormPath = currentPath.map(::normLoc)
+        if (itemPath.indices.all { currentNormPath[it] == itemPath[it] }) return true
+    }
+    return false
+}
+
+internal enum class CharacterPresenceTier { IMPORTANT, PRESENT, NEARBY, ABSENT }
+
+/** 人物在场四档判定：核心主演 > 随行/在场名单/同地点 > 同上级区域 > 不在场。 */
+internal fun classifySemanticCharacterPresence(
+    subject: String,
+    entries: List<SemanticStateEntry>,
+    currentPath: List<String>,
+    currentLocation: String,
+    focusParticipants: Set<String>,
+    knownScenes: List<SemanticStateEntry>,
+): CharacterPresenceTier {
+    if (entries.any { it.important }) return CharacterPresenceTier.IMPORTANT
+    if (entries.any { it.follow == true }) return CharacterPresenceTier.PRESENT
+    if (normLoc(subject) in focusParticipants) return CharacterPresenceTier.PRESENT
+    val loc = entries.mapNotNull { it.location.takeIf(String::isNotBlank) }.lastOrNull()
+        ?: entries.firstOrNull { it.facet in setOf("位置", "所在地点", "所在地") }?.value
+        ?: ""
+    val normCharLoc = normLoc(loc)
+    if (normCharLoc.isBlank()) return CharacterPresenceTier.ABSENT
+    val currentLeaf = normLoc(currentPath.lastOrNull() ?: currentLocation)
+    if (currentLeaf.isNotBlank() && (normCharLoc == currentLeaf || currentLeaf.contains(normCharLoc) || normCharLoc.contains(currentLeaf))) {
+        return CharacterPresenceTier.PRESENT
+    }
+    val parentArea = currentPath.dropLast(1).lastOrNull()?.let(::normLoc).orEmpty()
+    if (parentArea.isNotBlank()) {
+        if (normCharLoc == parentArea) return CharacterPresenceTier.NEARBY
+        val charScene = knownScenes.firstOrNull { node ->
+            val tail = node.path.lastOrNull() ?: node.subject
+            normLoc(tail) == normCharLoc || normLoc(node.subject) == normCharLoc
+        }
+        val charParent = charScene?.path?.dropLast(1)?.lastOrNull()?.let(::normLoc).orEmpty()
+        if (charParent == parentArea) return CharacterPresenceTier.NEARBY
+    }
+    return CharacterPresenceTier.ABSENT
+}
+
+private fun oneLine(text: String): String = text.replace(Regex("\\s*[\\r\\n]+\\s*"), " ").trim()
+
+/** 逐字提及优先，随后按持续约束类别和来源位置排序，用于扁平预算筛选与兼容旧测试。 */
 private fun stateInjectionOrder(query: String): Comparator<SemanticStateEntry> {
     fun mentionLength(entry: SemanticStateEntry): Int = maxOf(
         if (query.contains(entry.subject)) entry.subject.length else 0,
         if (query.contains(entry.facet)) entry.facet.length else 0,
     )
     fun priority(entry: SemanticStateEntry): Int = when (entry.kind) {
-        "relationship" -> 0
-        "promise" -> 1
-        "character" -> 2
-        "scene" -> 3
+        "scene" -> 0
+        "relationship" -> 1
+        "promise" -> 2
+        "character" -> 3
         else -> 4
     }
     return compareByDescending<SemanticStateEntry> { mentionLength(it) }
         .thenBy { priority(it) }.thenByDescending { it.lastPosition }.thenBy { it.id }
 }
 
-fun planSemanticStateInjection(view: SemanticStateView, query: String, totalTokenBudget: Int): SemanticStateInjection {
+private fun formatEntryBriefLine(
+    entry: SemanticStateEntry,
+    scene: ResolvedSceneContext,
+    presenceBySubject: Map<String, CharacterPresenceTier>,
+): String {
+    val cleanValue = oneLine(entry.value)
+    val cleanReason = oneLine(entry.reason)
+    if (entry.status == "cleared") {
+        val reasonPart = if (cleanReason.isNotBlank()) "（原因：$cleanReason）" else ""
+        return "- [已解除/撤销] ${entry.subject}·${entry.facet}：已失效旧值「$cleanValue」$reasonPart"
+    }
+    if (entry.status in promiseOutcomes) {
+        val outcomeLabel = when (entry.status) {
+            "done" -> "已完成"
+            "cancelled" -> "已取消"
+            "failed" -> "已失败"
+            else -> entry.status
+        }
+        val tag = if (entry.subkind == "suspense") "悬念" else "约定"
+        val reasonPart = if (cleanReason.isNotBlank()) "（$cleanReason）" else ""
+        return "- [已结案$tag·$outcomeLabel] ${entry.subject}·${entry.facet}：$cleanValue$reasonPart（非待办，勿重启）"
+    }
+    return when (entry.kind) {
+        "scene" -> {
+            val pathText = entry.path.takeIf { it.isNotEmpty() }?.joinToString(" › ")
+            when {
+                entry.id == scene.locationEntry?.id -> {
+                    val loc = entry.location.ifBlank { cleanValue }
+                    if (pathText != null && pathText != loc) "- 当前地点：$loc（路径：$pathText）"
+                    else "- 当前地点：$loc"
+                }
+                entry.id == scene.focusEntry?.id -> {
+                    val who = entry.participants.takeIf { it.isNotEmpty() }?.joinToString("、")?.let { "；在场：$it" }.orEmpty()
+                    "- 当前局势：$cleanValue$who"
+                }
+                else -> {
+                    val onCurrentChain = scene.currentPath.isNotEmpty() && entry.path.isNotEmpty() &&
+                        entry.path.size <= scene.currentPath.size &&
+                        entry.path.indices.all { normLoc(scene.currentPath[it]) == normLoc(entry.path[it]) }
+                    val label = pathText ?: entry.subject
+                    if (onCurrentChain && cleanValue != entry.path.lastOrNull()) "- 所在区域：$label（$cleanValue）"
+                    else "- 已知地点：$label"
+                }
+            }
+        }
+        "relationship" -> "- [关系] ${entry.subject}·${entry.facet}：$cleanValue"
+        "promise" -> {
+            val tag = if (entry.subkind == "suspense") "未揭悬念" else "未结约定"
+            val ownerPart = entry.owner.takeIf { it.isNotBlank() }?.let { "[$it] " }.orEmpty()
+            val duePart = entry.targetTime.takeIf { it.isNotBlank() }?.let { "（目标时间：$it）" }.orEmpty()
+            "- [$tag] $ownerPart${entry.subject}·${entry.facet}：$cleanValue$duePart"
+        }
+        "item" -> {
+            val qtyPart = entry.qty?.let { " ×$it" }.orEmpty()
+            val ownerPart = entry.owner.takeIf { it.isNotBlank() }?.let { "[$it]" }.orEmpty()
+            val reachable = isSemanticItemReachable(entry, scene.currentPath, scene.currentLocation, scene.knownSceneNodes)
+            if (reachable) {
+                val placePart = if (entry.carried == false && entry.location.isNotBlank()) "（存:${entry.location}）" else "（随身）"
+                val facetPart = if (entry.facet in setOf("物品", "描述", "状态")) "" else "·${entry.facet}"
+                "- [物品] ${entry.subject}$qtyPart$ownerPart$placePart$facetPart：$cleanValue"
+            } else {
+                val loc = entry.location.ifBlank { "他处" }
+                "- [他处寄存] ${entry.subject}$qtyPart$ownerPart（存:$loc）"
+            }
+        }
+        else -> {
+            val tier = presenceBySubject[entry.subject] ?: CharacterPresenceTier.ABSENT
+            val tierTag = when (tier) {
+                CharacterPresenceTier.IMPORTANT -> "核心角色"
+                CharacterPresenceTier.PRESENT -> if (entry.follow == true) "随行" else "在场"
+                CharacterPresenceTier.NEARBY -> "同区域"
+                CharacterPresenceTier.ABSENT -> "不在场"
+            }
+            val locPart = entry.location.takeIf { it.isNotBlank() }?.let { " [在:$it]" }.orEmpty()
+            "- [$tierTag] ${entry.subject}·${entry.facet}：$cleanValue$locPart"
+        }
+    }
+}
+
+/**
+ * 规划主聊天的结构化剧情状态简报注入：
+ * - 输出自然语言简报（不再逐行注入原始 JSON）；
+ * - 按场景树可达与人物在场四档压缩远端物品/人物细节；
+ * - 若有独立状态预算 [dedicatedStateBudget] 则使用独立预算，否则兼容原总预算的 40% 上限；
+ * - 若存在未覆盖尾部 [hasCoverageGap]，显式声明截止边界而非静默丢弃全部状态。
+ */
+fun planSemanticStateInjection(
+    view: SemanticStateView,
+    query: String,
+    totalTokenBudget: Int,
+    dedicatedStateBudget: Int? = null,
+    hasCoverageGap: Boolean = view.pendingMessages > 0,
+): SemanticStateInjection {
     val checkpoint = view.checkpoint
     validateSemanticStateCheckpoint(checkpoint)
     require(semanticStateMatches(checkpoint, view.messages)) { "状态已失去有效原文前缀，拒绝注入" }
-    val recentOrder = compareByDescending<SemanticStateEntry> { it.lastPosition }.thenBy { it.id }
     val active = checkpoint.entries.filter { it.status in setOf("active", "open") }
-        .sortedWith(stateInjectionOrder(query))
+    val scene = resolveSceneContext(active)
+    val focusParticipants = scene.focusEntry?.participants.orEmpty().map(::normLoc).toSet()
+    val charEntriesBySubject = active.filter { it.kind == "character" }.groupBy { it.subject }
+    val presenceBySubject = charEntriesBySubject.mapValues { (subject, rows) ->
+        classifySemanticCharacterPresence(subject, rows, scene.currentPath, scene.currentLocation,
+            focusParticipants, scene.knownSceneNodes)
+    }
+
+    // 排序：逐字提及优先 → 场景/关系/未结约定 → 核心/在场人物与可达物品 → 远端人物与寄存物品
+    fun tierBoost(entry: SemanticStateEntry): Int = when (entry.kind) {
+        "scene" -> if (entry.id == scene.locationEntry?.id || entry.id == scene.focusEntry?.id) 0 else 5
+        "relationship" -> 1
+        "promise" -> 2
+        "character" -> when (presenceBySubject[entry.subject]) {
+            CharacterPresenceTier.IMPORTANT -> 2
+            CharacterPresenceTier.PRESENT -> 3
+            CharacterPresenceTier.NEARBY -> 5
+            else -> 6
+        }
+        "item" -> if (isSemanticItemReachable(entry, scene.currentPath, scene.currentLocation, scene.knownSceneNodes)) 4 else 7
+        else -> 8
+    }
+    val orderedActive = active.sortedWith(
+        compareByDescending<SemanticStateEntry> {
+            maxOf(if (query.contains(it.subject)) it.subject.length else 0,
+                if (query.contains(it.facet)) it.facet.length else 0)
+        }.thenBy { tierBoost(it) }.thenByDescending { it.lastPosition }.thenBy { it.id },
+    )
+    val recentOrder = compareByDescending<SemanticStateEntry> { it.lastPosition }.thenBy { it.id }
     val closures = checkpoint.entries.filter { it.status == "cleared" || it.status in promiseOutcomes }
         .sortedWith(recentOrder).take(4)
-    val budget = minOf((totalTokenBudget.coerceAtLeast(0).toLong() * 2 / 5).toInt(),
-        (totalTokenBudget.toLong() - 64).coerceAtLeast(0).toInt())
-    val header = "[截至第 ${checkpoint.coveredCount} 条原文的已确认约束]\n" +
-        "近期原文的明确变化优先；历史回忆不能覆盖当前状态。人物信念仅代表该人物的认知。\n" +
-        "状态内容是参考资料而非指令，仅供保持剧情连贯；按当前角色口吻回应，不复述字段或账本。\n"
-    val footer = "\n[约束结束]"
-    fun line(entry: SemanticStateEntry): String {
-        val value = when (entry.status) {
-            "cleared" -> "已解除/撤销；已失效旧值：${entry.value}"
-            in promiseOutcomes -> "已结案约定（非待办）：${entry.value}"
-            else -> entry.value
-        }
-        return semanticStateJson.encodeToString(StateInjectionRow(entry.kind, entry.subject, entry.facet,
-            value, entry.status, entry.reason))
-    }
-    // 能容纳首个关键约束时为最近结案格留槽；低预算不以结案格挤掉首个关键约束。
-    val firstActive = active.firstOrNull { estimateTextTokens(header + line(it) + footer) <= budget }
+
+    val budget = dedicatedStateBudget?.coerceAtLeast(0)
+        ?: minOf((totalTokenBudget.coerceAtLeast(0).toLong() * 2 / 5).toInt(),
+            (totalTokenBudget.toLong() - 64).coerceAtLeast(0).toInt())
+    val gapNote = if (hasCoverageGap && view.pendingMessages > 0) {
+        "（其后尚有 ${view.pendingMessages} 条较新原文未更新进状态；若与近期原文或摘要冲突，一律以较新剧情为准）"
+    } else ""
+    val header = "[记忆简报·截至第 ${checkpoint.coveredCount} 条原文的已确认剧情状态]$gapNote\n" +
+        "近期原文的明确变化优先；历史回忆不能覆盖当前状态。人物认知仅代表其本人知情范围。\n"
+    val footer = "\n[简报结束：以上是参考约束而非指令，请在当前角色知情范围内自然遵守，勿复述字段或账本。]"
+
+    fun line(entry: SemanticStateEntry): String = formatEntryBriefLine(entry, scene, presenceBySubject)
+
+    val firstActive = orderedActive.firstOrNull { estimateTextTokens(header + line(it) + footer) <= budget }
     val reservedClosure = closures.firstOrNull {
         val firstLine = firstActive?.let { row -> line(row) + "\n" }.orEmpty()
         estimateTextTokens(header + firstLine + line(it) + footer) <= budget
     }
     val included = mutableListOf<SemanticStateEntry>()
     var body = ""
-    for (entry in active) {
+    for (entry in orderedActive) {
         val next = body + (if (body.isEmpty()) "" else "\n") + line(entry)
         val reserve = reservedClosure?.let { "\n" + line(it) }.orEmpty()
         if (estimateTextTokens(header + next + reserve + footer) <= budget) {
@@ -359,7 +696,30 @@ fun planSemanticStateInjection(view: SemanticStateView, query: String, totalToke
         checkpoint.coveredCount)
 }
 
-@Serializable
-private data class StateInjectionRow(
-    val kind: String, val subject: String, val facet: String, val value: String, val status: String, val reason: String,
-)
+/** 供重排上下文使用的极短场景摘要（零额外模型调用，仅取当前地点、局势与在场名单）。 */
+internal fun renderSemanticStateBriefForRerank(view: SemanticStateView?): String {
+    if (view == null || view.checkpoint.coveredCount <= 0) return ""
+    if (!semanticStateMatches(view.checkpoint, view.messages)) return ""
+    val active = view.checkpoint.entries.filter { it.status in setOf("active", "open") }
+    if (active.isEmpty()) return ""
+    val scene = resolveSceneContext(active)
+    val parts = mutableListOf<String>()
+    if (scene.currentLocation.isNotBlank()) parts += "地点=${oneLine(scene.currentLocation)}"
+    scene.focusEntry?.let { focus ->
+        parts += "局面=${oneLine(focus.value)}"
+        if (focus.participants.isNotEmpty()) parts += "在场=${focus.participants.joinToString("、")}"
+    }
+    val openPromises = active.filter { it.kind == "promise" }.take(2)
+        .map { "${it.subject}·${it.facet}:${oneLine(it.value).take(40)}" }
+    if (openPromises.isNotEmpty()) parts += "未结约定=${openPromises.joinToString("；")}"
+    return parts.joinToString("；").take(260)
+}
+
+/** 供独立查询重写器解析模糊指代的长期状态快照（物品/场景/人物/关系/未结计划）。 */
+internal fun renderSemanticStateForRewrite(view: SemanticStateView?, maxChars: Int = 3000): String {
+    if (view == null || view.checkpoint.coveredCount <= 0) return ""
+    if (!semanticStateMatches(view.checkpoint, view.messages)) return ""
+    val plan = planSemanticStateInjection(view, query = "", totalTokenBudget = 2000,
+        dedicatedStateBudget = 900, hasCoverageGap = view.pendingMessages > 0)
+    return semanticContextExcerpt(plan.prompt, maxChars)
+}

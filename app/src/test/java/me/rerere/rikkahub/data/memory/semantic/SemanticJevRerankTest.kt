@@ -59,6 +59,20 @@ class SemanticJevRerankTest {
         assertFalse(context.any { it.isLowSurrogate() })
     }
 
+    @Test fun longCurrentQueryKeepsBothHeadAndTailAndIncludesIntentAndStateBrief() {
+        val longQuery = "开头动作：" + "铺垫描写".repeat(300) + "末尾换题：把银钥匙还给顾辰。"
+        val context = semanticRerankContext(
+            query = longQuery,
+            recentContext = "assistant: 我拿着钥匙站在门边。",
+            stateBrief = "地点=归雁客栈；在场=林夏、顾辰",
+            rewrittenIntent = "林夏准备出门时把此前借来的银钥匙归还给顾辰。",
+        )
+        assertTrue(context.contains("开头动作"))
+        assertTrue(context.contains("把银钥匙还给顾辰"))
+        assertTrue(context.contains("当前场景意图：林夏准备出门时把此前借来的银钥匙归还给顾辰。"))
+        assertTrue(context.contains("当前已确认场景状态：地点=归雁客栈；在场=林夏、顾辰"))
+    }
+
     @Test fun candidateKeepsCompleteBodyAndScopeWithoutStorageMetadata() {
         val body = "  首行\n" + "完整记忆😀".repeat(1000) + "\n末行  "
         val memory = SemanticMemoryEntity(id = "m", assistantId = "a", conversationId = "c",

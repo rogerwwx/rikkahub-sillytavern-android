@@ -42,6 +42,9 @@ data class SemanticRecallResult(
     val assistantVectorCandidates: Int = 0,
     val baselineCandidateIds: List<String> = emptyList(),
     val plannedCandidateIds: List<String> = emptyList(),
+    val plannedUseLexical: Boolean = false,
+    val plannedLexicalCandidates: Int = 0,
+    val plannedVectorCandidates: Int = 0,
 )
 
 /** 手动管理、工具、自动召回和维护共同使用的唯一语义后端。 */
@@ -271,8 +274,8 @@ class SemanticMemoryRepository(
                 val config = settings.normalized()
                 val queries = semanticRecallQueries(query, previousAssistantMessage, config.useAssistantContext)
                 val expansions = if (config.queryPlanningEnabled) plannedQueries.map { it.trim() }
-                    .filter { it.isNotBlank() && it.length <= 240 && it != queries.mainQuery }
-                    .distinct().take(2) else emptyList()
+                    .filter { it.isNotBlank() && it.length <= MAX_REWRITE_QUERY_CHARS }
+                    .distinct().take(MAX_REWRITE_QUERIES) else emptyList()
                 val retrievalQuery = queries.mainQuery
                 val vectorQuery = queries.mainVectorQuery
                 val now = System.currentTimeMillis()
@@ -289,154 +292,246 @@ class SemanticMemoryRepository(
                 val assistantRawVectorScores = mutableMapOf<String, Double>()
                 val plannedRawVectorScores = expansions.map { mutableMapOf<String, Double>() }
                 val plannedLexicalErrors = BooleanArray(expansions.size)
-                // 启用 Jev 时每路容量至少覆盖 N，保证重排池能拿到两路头部；关闭时保持原容量，不加请求。
+                // 启用 Jev 时每路容量至少覆盖 N，保证重排池能拿到头部；关闭时保持原容量，不加请求。
                 val jevPool = config.dream.jevCandidateCount.takeIf { config.dream.jevEnabled && config.dream.jevRecall }
                 val limit = maxOf(config.topK * config.candidateMultiplier, jevPool ?: 0)
-                // 词法只检索"当前话题"：向量始终包含完整 query，这里由原生切词收敛成内容词 OR。
-                // 不再把全文所有跨词二元组同权并入主查询——那会把语气/动作词混进 BM25 主信号。
-                val lexicalFocus = semanticLexicalFocus(retrievalQuery)
-                val nativeTokens = if (lexicalFocus.isBlank()) "" else semanticNativeTokens(lexicalFocus)
-                val lexicalTerms = semanticLexicalTerms(lexicalFocus, nativeTokens.orEmpty())
-                val lexicalExpression = semanticLexicalExpression(lexicalTerms.atoms)
-                if (nativeTokens == null) filters["lexical_unsegmented"] = 1
-                val lexical = try {
-                    if (retrievalQuery.isBlank()) emptyList() else
-                        recallLexical(lexicalExpression, assistantId, conversationId, now, limit)
-                } catch (error: CancellationException) { throw error
-                } catch (error: Exception) {
-                    lexicalError = true
-                    degraded += "BM25 检索失败（${error.javaClass.simpleName}）"
-                    emptyList()
-                }
-                // 跨角色辅助查询不再做话题聚焦，保留上一回复与完整当前消息的词法信息。
-                var assistantTerms: SemanticLexicalTerms? = null
-                val assistantLexical = try {
-                    queries.assistantQuery?.let { auxiliary ->
-                        val tokens = semanticNativeTokens(auxiliary)
-                        val terms = semanticLexicalTerms(auxiliary, tokens.orEmpty())
-                        assistantTerms = terms
-                        if (tokens == null) filters["assistant_lexical_unsegmented"] = 1
-                        recallLexical(semanticLexicalExpression(terms.atoms), assistantId, conversationId, now, limit)
-                    }.orEmpty()
-                } catch (error: CancellationException) { throw error
-                } catch (error: Exception) {
-                    assistantError = true
-                    degraded += "助手辅助词法检索失败（${error.javaClass.simpleName}）"
-                    emptyList()
-                }
-                // 每条扩展独立词法入口；只降级自身，不改变主/上一助手路线的错误状态。
-                val plannedLexical = expansions.mapIndexed { index, expansion ->
-                    try {
-                        val focus = semanticLexicalFocus(expansion)
-                        val tokens = semanticNativeTokens(focus)
-                        if (tokens == null) filters["planned_${index + 1}_lexical_unsegmented"] = 1
-                        val terms = semanticLexicalTerms(focus, tokens.orEmpty())
-                        recallLexical(semanticLexicalExpression(terms.atoms), assistantId, conversationId, now, limit)
-                    } catch (cancel: CancellationException) { throw cancel
-                    } catch (error: Exception) {
-                        plannedLexicalErrors[index] = true
-                        degraded += "规划查询 ${index + 1} 词法失败（${error.javaClass.simpleName}）"
-                        emptyList()
-                    }
-                }
+                val importance = active.associate { it.id to it.importance }
+
+                // 1:1 柏宝书直查模式：查询重写开启且产出有效 Q 时，直接仅用重写 Q 检索（不混入原始对话噪声）；
+                // 若重写向量批次失败，则完整回退到原有基线召回，绝不阻断召回。
+                var rewriteDirectUsed = false
                 var plannedVectorFailed = false
+                var plannedLexical: List<List<Pair<String, Double>>> = expansions.map { emptyList() }
                 var plannedVector: List<List<Pair<String, Double>>> = expansions.map { emptyList() }
-                var assistantVector: List<Pair<String, Double>> = emptyList()
-                val vector = try {
-                    val base = fingerprint(config)
-                    val batch = requestSemanticPlannedBatch(queries.vectorInputs, expansions) { input ->
-                        request(assistantId, input, config, "query", conversationId = conversationId).also { (actual, vectors) ->
-                            check(actual == "$base:${vectors.first().size}" && fingerprint(config) == base) {
-                                "Embedding 查询配置在请求期间变化"
+                var plannedRanked: List<List<SemanticRankHit>> = expansions.map { emptyList() }
+
+                if (expansions.isNotEmpty()) {
+                    // 重写短句默认纯向量（1:1 柏宝书）；开启 queryRewriteUseLexical 时再额外跑 BM25。
+                    if (config.queryRewriteUseLexical) {
+                        plannedLexical = expansions.mapIndexed { index, expansion ->
+                            try {
+                                val focus = semanticLexicalFocus(expansion)
+                                val tokens = semanticNativeTokens(focus)
+                                if (tokens == null) filters["planned_${index + 1}_lexical_unsegmented"] = 1
+                                val terms = semanticLexicalTerms(focus, tokens.orEmpty())
+                                recallLexical(semanticLexicalExpression(terms.atoms), assistantId, conversationId, now, limit)
+                            } catch (cancel: CancellationException) { throw cancel
+                            } catch (error: Exception) {
+                                plannedLexicalErrors[index] = true
+                                degraded += "重写查询 ${index + 1} 词法失败（${error.javaClass.simpleName}）"
+                                emptyList()
                             }
                         }
                     }
-                    plannedVectorFailed = batch.plannedFailed
-                    if (plannedVectorFailed) degraded += "规划向量 batch 失败，已恢复原查询 batch"
-                    val (queryFingerprint, queryVectors) = batch.value
-                    val queryDimension = queryVectors.first().size
-                    check(queryFingerprint == "$base:$queryDimension" && fingerprint(config) == base) {
-                        "Embedding 查询配置在请求期间变化"
+                    try {
+                        val base = fingerprint(config)
+                        val (queryFingerprint, queryVectors) = request(
+                            assistantId, expansions, config, "query", conversationId = conversationId,
+                        )
+                        val queryDimension = queryVectors.first().size
+                        check(queryFingerprint == "$base:$queryDimension" && fingerprint(config) == base) {
+                            "Embedding 查询配置在请求期间变化"
+                        }
+                        val live = assistantSettings(assistantId)
+                        check(live == null || (live.embeddingModelId == config.embeddingModelId && live.dimensions == config.dimensions)) {
+                            "Embedding 查询模型在请求期间变化"
+                        }
+                        var validVectorCount = 0
+                        active.forEach { memory ->
+                            val reason = when {
+                                memory.embedding == null -> "missing_vector"
+                                memory.embeddingFingerprint != "$base:${memory.embeddingDimension}" -> "old_model"
+                                memory.embeddedVersion != memory.contentVersion -> "stale_content_version"
+                                memory.contentHash != semanticContentHash(memory.content) -> "content_hash_changed"
+                                memory.embeddingDimension != queryDimension -> "dimension_mismatch"
+                                else -> null
+                            }
+                            if (reason != null) {
+                                filters[reason] = (filters[reason] ?: 0) + 1
+                                return@forEach
+                            }
+                            val memoryVector = SemanticVectors.decode(memory.embedding, memory.embeddingDimension)
+                            if (memoryVector == null) {
+                                filters["invalid_vector_values"] = (filters["invalid_vector_values"] ?: 0) + 1
+                                return@forEach
+                            }
+                            validVectorCount++
+                            queryVectors.forEachIndexed { index, planned ->
+                                plannedRawVectorScores[index][memory.id] = SemanticVectors.cosine(planned, memoryVector)
+                            }
+                        }
+                        filters["invalid_vector"] = active.size - validVectorCount
+                        plannedVector = plannedRawVectorScores.mapIndexed { index, scores ->
+                            filters["planned_${index + 1}_below_similarity"] = scores.values.count { it < config.minSimilarity }
+                            scores.toList().filter { it.second >= config.minSimilarity }
+                                .sortedByDescending { it.second }.take(limit)
+                        }
+                        rewriteDirectUsed = true
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (error: Exception) {
+                        plannedVectorFailed = true
+                        degraded += "重写向量检索失败，已回退原基线（${error.javaClass.simpleName}）"
                     }
-                    val live = assistantSettings(assistantId)
-                    check(live == null || (live.embeddingModelId == config.embeddingModelId && live.dimensions == config.dimensions)) {
-                        "Embedding 查询模型在请求期间变化"
+                }
+
+                var lexical: List<Pair<String, Double>> = emptyList()
+                var vector: List<Pair<String, Double>> = emptyList()
+                var assistantLexical: List<Pair<String, Double>> = emptyList()
+                var assistantVector: List<Pair<String, Double>> = emptyList()
+                var lexicalFocus = ""
+                var lexicalExpression = ""
+                var lexicalTerms = SemanticLexicalTerms(emptyList(), "rewrite_direct")
+                var assistantTerms: SemanticLexicalTerms? = null
+                var fusion = SemanticContextFusion(emptyList(), 0.0)
+
+                val ranked: List<SemanticRankHit>
+                val baselineCandidateRawIds: List<String>
+                val plannedCandidateRawIds: List<String>
+
+                if (rewriteDirectUsed) {
+                    // 多路 Q 融合：纯向量时等价于 1:1 柏宝书 max_i cosine(q_i, memory)；开启 BM25 时各路融合后再取各记忆最佳分。
+                    plannedRanked = expansions.indices.map { index ->
+                        val qLexical = if (config.queryRewriteUseLexical) plannedLexical[index] else emptyList()
+                        fuseSemanticRanks(
+                            lexical = qLexical,
+                            vector = plannedVector[index],
+                            minSimilarity = config.minSimilarity,
+                            topK = limit * 2,
+                            rrfK = config.rrfK,
+                            importance = importance,
+                            lexicalError = !config.queryRewriteUseLexical || plannedLexicalErrors[index],
+                            vectorError = false,
+                        ).map { it.copy(vectorScore = plannedRawVectorScores[index][it.id] ?: it.vectorScore) }
                     }
-                    val mainVectors = queryVectors.take(vectorQuery.inputs.size)
-                    val auxiliary = queries.assistantQuery?.let { queryVectors[vectorQuery.inputs.size] }
-                    val plannedVectors = if (plannedVectorFailed) emptyList() else queryVectors.drop(queries.vectorInputs.size)
-                    // 逐条解码，在同一次扫描内计算主/辅助余弦；只保留分数，不常驻整库装箱向量。
-                    active.forEach { memory ->
-                        val reason = when {
-                            memory.embedding == null -> "missing_vector"
-                            memory.embeddingFingerprint != "$base:${memory.embeddingDimension}" -> "old_model"
-                            memory.embeddedVersion != memory.contentVersion -> "stale_content_version"
-                            memory.contentHash != semanticContentHash(memory.content) -> "content_hash_changed"
-                            memory.embeddingDimension != queryDimension -> "dimension_mismatch"
-                            else -> null
+                    ranked = plannedRanked.flatten()
+                        .groupBy { it.id }
+                        .values
+                        .map { group ->
+                            val best = group.maxWith(
+                                compareBy<SemanticRankHit> { it.score }
+                                    .thenBy { it.vectorScore ?: Double.NEGATIVE_INFINITY }
+                                    .thenByDescending { it.id }
+                            )
+                            val bestVec = group.mapNotNull { it.vectorScore }.maxOrNull()
+                            val bestVecRank = group.mapNotNull { it.vectorRank }.minOrNull()
+                            val bestLexRank = group.mapNotNull { it.lexicalRank }.minOrNull()
+                            best.copy(
+                                vectorScore = bestVec ?: best.vectorScore,
+                                vectorRank = bestVecRank ?: best.vectorRank,
+                                lexicalRank = bestLexRank ?: best.lexicalRank,
+                            )
                         }
-                        if (reason != null) {
-                            filters[reason] = (filters[reason] ?: 0) + 1
-                            return@forEach
+                        .sortedWith(
+                            compareByDescending<SemanticRankHit> { it.score }
+                                .thenByDescending { it.vectorScore ?: Double.NEGATIVE_INFINITY }
+                                .thenBy { it.id }
+                        )
+                        .take(limit * 2)
+                    baselineCandidateRawIds = emptyList()
+                    plannedCandidateRawIds = ranked.map { it.id }
+                } else {
+                    // 原始基线召回（查询重写未启用、未产出有效 Q 或重写向量失败时自动走此路径）
+                    lexicalFocus = semanticLexicalFocus(retrievalQuery)
+                    val nativeTokens = if (lexicalFocus.isBlank()) "" else semanticNativeTokens(lexicalFocus)
+                    lexicalTerms = semanticLexicalTerms(lexicalFocus, nativeTokens.orEmpty())
+                    lexicalExpression = semanticLexicalExpression(lexicalTerms.atoms)
+                    if (nativeTokens == null) filters["lexical_unsegmented"] = 1
+                    lexical = try {
+                        if (retrievalQuery.isBlank()) emptyList() else
+                            recallLexical(lexicalExpression, assistantId, conversationId, now, limit)
+                    } catch (error: CancellationException) { throw error
+                    } catch (error: Exception) {
+                        lexicalError = true
+                        degraded += "BM25 检索失败（${error.javaClass.simpleName}）"
+                        emptyList()
+                    }
+                    // 跨角色辅助查询不再做话题聚焦，保留上一回复与完整当前消息的词法信息。
+                    assistantLexical = try {
+                        queries.assistantQuery?.let { auxiliary ->
+                            val tokens = semanticNativeTokens(auxiliary)
+                            val terms = semanticLexicalTerms(auxiliary, tokens.orEmpty())
+                            assistantTerms = terms
+                            if (tokens == null) filters["assistant_lexical_unsegmented"] = 1
+                            recallLexical(semanticLexicalExpression(terms.atoms), assistantId, conversationId, now, limit)
+                        }.orEmpty()
+                    } catch (error: CancellationException) { throw error
+                    } catch (error: Exception) {
+                        assistantError = true
+                        degraded += "助手辅助词法检索失败（${error.javaClass.simpleName}）"
+                        emptyList()
+                    }
+                    vector = try {
+                        val base = fingerprint(config)
+                        val (queryFingerprint, queryVectors) = request(
+                            assistantId, queries.vectorInputs, config, "query", conversationId = conversationId,
+                        )
+                        val queryDimension = queryVectors.first().size
+                        check(queryFingerprint == "$base:$queryDimension" && fingerprint(config) == base) {
+                            "Embedding 查询配置在请求期间变化"
                         }
-                        val memoryVector = SemanticVectors.decode(memory.embedding, memory.embeddingDimension)
-                        if (memoryVector == null) {
-                            filters["invalid_vector_values"] = (filters["invalid_vector_values"] ?: 0) + 1
-                            return@forEach
+                        val live = assistantSettings(assistantId)
+                        check(live == null || (live.embeddingModelId == config.embeddingModelId && live.dimensions == config.dimensions)) {
+                            "Embedding 查询模型在请求期间变化"
                         }
-                        rawVectorScores[memory.id] = mainVectors.maxOf { SemanticVectors.cosine(it, memoryVector) }
+                        val mainVectors = queryVectors.take(vectorQuery.inputs.size)
+                        val auxiliary = queries.assistantQuery?.let { queryVectors[vectorQuery.inputs.size] }
+                        active.forEach { memory ->
+                            val reason = when {
+                                memory.embedding == null -> "missing_vector"
+                                memory.embeddingFingerprint != "$base:${memory.embeddingDimension}" -> "old_model"
+                                memory.embeddedVersion != memory.contentVersion -> "stale_content_version"
+                                memory.contentHash != semanticContentHash(memory.content) -> "content_hash_changed"
+                                memory.embeddingDimension != queryDimension -> "dimension_mismatch"
+                                else -> null
+                            }
+                            if (reason != null) {
+                                filters[reason] = (filters[reason] ?: 0) + 1
+                                return@forEach
+                            }
+                            val memoryVector = SemanticVectors.decode(memory.embedding, memory.embeddingDimension)
+                            if (memoryVector == null) {
+                                filters["invalid_vector_values"] = (filters["invalid_vector_values"] ?: 0) + 1
+                                return@forEach
+                            }
+                            rawVectorScores[memory.id] = mainVectors.maxOf { SemanticVectors.cosine(it, memoryVector) }
+                            if (auxiliary != null) {
+                                assistantRawVectorScores[memory.id] = SemanticVectors.cosine(auxiliary, memoryVector)
+                            }
+                        }
+                        filters["invalid_vector"] = active.size - rawVectorScores.size
+                        filters["below_similarity"] = rawVectorScores.values.count { it < config.minSimilarity }
                         if (auxiliary != null) {
-                            assistantRawVectorScores[memory.id] = SemanticVectors.cosine(auxiliary, memoryVector)
+                            filters["assistant_below_similarity"] =
+                                assistantRawVectorScores.values.count { it < config.minSimilarity }
+                            assistantVector = assistantRawVectorScores.toList()
+                                .filter { it.second >= config.minSimilarity }.sortedByDescending { it.second }.take(limit)
                         }
-                        plannedVectors.forEachIndexed { index, planned ->
-                            plannedRawVectorScores[index][memory.id] = SemanticVectors.cosine(planned, memoryVector)
-                        }
-                    }
-                    filters["invalid_vector"] = active.size - rawVectorScores.size
-                    filters["below_similarity"] = rawVectorScores.values.count { it < config.minSimilarity }
-                    if (auxiliary != null) {
-                        filters["assistant_below_similarity"] =
-                            assistantRawVectorScores.values.count { it < config.minSimilarity }
-                        assistantVector = assistantRawVectorScores.toList()
+                        rawVectorScores.toList()
                             .filter { it.second >= config.minSimilarity }.sortedByDescending { it.second }.take(limit)
+                    } catch (error: CancellationException) { throw error
+                    } catch (error: Exception) {
+                        vectorError = true
+                        degraded += if (error.message?.startsWith("请明确") == true || error.message?.startsWith("选定") == true ||
+                            error.message?.startsWith("语义 Embedding") == true || error.message?.startsWith("Embedding ") == true)
+                            error.message!! else "向量路不可用（${error.javaClass.simpleName}）"
+                        filters["invalid_vector"] = active.size
+                        emptyList()
                     }
-                    plannedVector = plannedRawVectorScores.mapIndexed { index, scores ->
-                        filters["planned_${index + 1}_below_similarity"] = scores.values.count { it < config.minSimilarity }
-                        scores.toList().filter { it.second >= config.minSimilarity }.sortedByDescending { it.second }.take(limit)
-                    }
-                    rawVectorScores.toList()
-                        .filter { it.second >= config.minSimilarity }.sortedByDescending { it.second }.take(limit)
-                } catch (error: CancellationException) { throw error
-                } catch (error: Exception) {
-                    vectorError = true
-                    degraded += if (error.message?.startsWith("请明确") == true || error.message?.startsWith("选定") == true ||
-                        error.message?.startsWith("语义 Embedding") == true || error.message?.startsWith("Embedding ") == true)
-                        error.message!! else "向量路不可用（${error.javaClass.simpleName}）"
-                    filters["invalid_vector"] = active.size
-                    emptyList()
+                    val mainRanked = fuseSemanticRanks(lexical, vector, config.minSimilarity, limit * 2, config.rrfK,
+                        importance, lexicalError = lexicalError, vectorError = vectorError)
+                        .map { it.copy(vectorScore = rawVectorScores[it.id] ?: it.vectorScore) }
+                    val assistantRanked = if (queries.assistantQuery == null || lexicalError || vectorError || assistantError) {
+                        emptyList()
+                    } else fuseSemanticRanks(assistantLexical, assistantVector, config.minSimilarity, limit * 2, config.rrfK,
+                        importance).map { it.copy(vectorScore = assistantRawVectorScores[it.id] ?: it.vectorScore) }
+                    fusion = fuseSemanticContext(mainRanked, assistantRanked,
+                        technicalError = lexicalError || vectorError || assistantError,
+                        preferAssistant = queries.preferAssistant)
+                    ranked = fusion.hits
+                    baselineCandidateRawIds = emptyList()
+                    plannedCandidateRawIds = emptyList()
                 }
-                // 融合走适配 RP 权重的 score 分数融合，随后只做重要度加权；
-                // 角色扮演里剧情时间与真实时钟脱钩，故不按写入/访问时间做新鲜度衰减。
-                // 单路失败时按排名占位，避免与失败路线比较名次。
-                val importance = active.associate { it.id to it.importance }
-                val mainRanked = fuseSemanticRanks(lexical, vector, config.minSimilarity, limit * 2, config.rrfK,
-                    importance, lexicalError = lexicalError, vectorError = vectorError)
-                    .map { it.copy(vectorScore = rawVectorScores[it.id] ?: it.vectorScore) }
-                val assistantRanked = if (queries.assistantQuery == null || lexicalError || vectorError || assistantError) {
-                    emptyList()
-                } else fuseSemanticRanks(assistantLexical, assistantVector, config.minSimilarity, limit * 2, config.rrfK,
-                    importance).map { it.copy(vectorScore = assistantRawVectorScores[it.id] ?: it.vectorScore) }
-                val fusion = fuseSemanticContext(mainRanked, assistantRanked,
-                    technicalError = lexicalError || vectorError || assistantError,
-                    preferAssistant = queries.preferAssistant)
-                val plannedRanked = expansions.indices.map { index ->
-                    fuseSemanticRanks(plannedLexical[index], plannedVector[index], config.minSimilarity, limit * 2,
-                        config.rrfK, importance, lexicalError = plannedLexicalErrors[index],
-                        vectorError = vectorError || plannedVectorFailed)
-                        .map { it.copy(vectorScore = plannedRawVectorScores[index][it.id] ?: it.vectorScore) }
-                }
-                val plannedFusion = mergeSemanticPlannedCandidates(fusion.hits, plannedRanked)
-                val ranked = plannedFusion.hits
                 // 核心只在已相关的候选内获得有限优先名额，不能绕过检索门槛。
                 // 网络等待期间编辑/删除/归档的候选退出本次结果；过滤发生在 TopK 之前。
                 val currentById = dao.revisions(assistantId, conversationId).associateBy { it.id }
@@ -458,28 +553,28 @@ class SemanticMemoryRepository(
                 val core = stable.filter { byId[it.id]?.isCore == true }.take(config.coreBudget)
                 val selected = (core + ordered).distinctBy { it.id }.take(config.topK)
                 val hits = selected.mapNotNull(::hitOf)
-                val baselineStable = fusion.hits.filter { it.id in byId }
-                val baselineOrdered = if (expansions.isEmpty()) selected else {
-                    val baseCore = baselineStable.filter { byId[it.id]?.isCore == true }.take(config.coreBudget)
-                    (baseCore + applySemanticMmr(baselineStable, config.topK) { byId[it]?.content.orEmpty() })
-                        .distinctBy { it.id }.take(config.topK)
-                }
-                val baselineIds = if (expansions.isEmpty()) emptyList() else
-                    plannedFusion.baselineCandidateIds.filter { it in byId }
-                val plannedIds = if (expansions.isEmpty()) emptyList() else
-                    plannedFusion.plannedCandidateIds.filter { it in byId }
+                val baselineOrdered = selected
+                val baselineIds = baselineCandidateRawIds.filter { it in byId }
+                val plannedIds = plannedCandidateRawIds.filter { it in byId }
                 val duration = System.nanoTime() - start
                 val status = if (hits.isNotEmpty()) "success" else if (lexicalError && vectorError) "failure" else "empty"
-                val result = SemanticRecallResult(hits, lexical.size, vector.size, filters, degraded, duration, event.id,
+                val plannedLexicalTotal = if (rewriteDirectUsed) plannedLexical.flatMap { it }.map { it.first }.distinct().size else 0
+                val plannedVectorTotal = if (rewriteDirectUsed) plannedVector.flatMap { it }.map { it.first }.distinct().size else 0
+                val effectiveLexicalCount = if (rewriteDirectUsed) plannedLexicalTotal else lexical.size
+                val effectiveVectorCount = if (rewriteDirectUsed) plannedVectorTotal else vector.size
+                val result = SemanticRecallResult(hits, effectiveLexicalCount, effectiveVectorCount, filters, degraded, duration, event.id,
                     candidates = candidates, queries = queries, assistantWeight = fusion.assistantWeight,
                     assistantLexicalCandidates = assistantLexical.size, assistantVectorCandidates = assistantVector.size,
-                    baselineCandidateIds = baselineIds, plannedCandidateIds = plannedIds)
+                    baselineCandidateIds = baselineIds, plannedCandidateIds = plannedIds,
+                    plannedUseLexical = config.queryRewriteUseLexical,
+                    plannedLexicalCandidates = plannedLexicalTotal,
+                    plannedVectorCandidates = plannedVectorTotal)
                 val fusionRankById = candidates.withIndex().associate { (index, hit) -> hit.memory.id to index + 1 }
                 dao.putEvent(event.copy(status = status, durationNanos = duration, detailJson = buildJsonObject {
-                    put("lexicalCandidates", lexical.size); put("vectorCandidates", vector.size)
+                    put("lexicalCandidates", effectiveLexicalCount); put("vectorCandidates", effectiveVectorCount)
+                    put("rewriteDirect", rewriteDirectUsed)
                     // 向量视图只记数量/策略，vectorScore 为各视图最佳余弦，不保存查询或正文。
-                    put("vectorQueryCount", queries.vectorInputs.size +
-                        if (vectorError || plannedVectorFailed) 0 else expansions.size)
+                    put("vectorQueryCount", if (rewriteDirectUsed) expansions.size else queries.vectorInputs.size)
                     put("vectorQueryStrategy", vectorQuery.strategy)
                     put("mainVectorQueryCount", vectorQuery.inputs.size)
                     put("assistantQueryStrategy", queries.assistantStrategy)
@@ -490,9 +585,12 @@ class SemanticMemoryRepository(
                     put("assistantVectorCandidates", assistantVector.size)
                     if (expansions.isNotEmpty()) {
                         put("plannedQueryCount", expansions.size)
+                        put("plannedUseLexical", config.queryRewriteUseLexical)
+                        put("plannedLexicalCandidates", plannedLexicalTotal)
+                        put("plannedVectorCandidates", plannedVectorTotal)
                         put("plannedVectorQueryCount", if (vectorError || plannedVectorFailed) 0 else expansions.size)
                         put("plannedFusionApplied", plannedIds.isNotEmpty())
-                        put("plannedFusionStrategy", "baseline_2_planned_1")
+                        put("plannedFusionStrategy", if (rewriteDirectUsed) "rewrite_direct" else "baseline_fallback")
                         put("plannedQueryHashes", JsonArray(expansions.map { JsonPrimitive(semanticContentHash(it)) }))
                         put("baselineCandidateIds", JsonArray(baselineIds.map(::JsonPrimitive)))
                         put("plannedCandidateIds", JsonArray(plannedIds.map(::JsonPrimitive)))

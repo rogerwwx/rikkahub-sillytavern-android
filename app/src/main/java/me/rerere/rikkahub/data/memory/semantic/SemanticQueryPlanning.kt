@@ -2,59 +2,152 @@ package me.rerere.rikkahub.data.memory.semantic
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.*
+import me.rerere.ai.ui.UIMessage
 
-data class SemanticQueryPlan(val queries: List<String> = emptyList(), val status: String)
+/** 查询重写结果：queries 供多路粗检索，intent 供精排（HTTP Rerank / Decision Rerank）理解当前场景。 */
+data class SemanticQueryPlan(
+    val queries: List<String> = emptyList(),
+    val status: String,
+    val intent: String = "",
+)
 
-/** 锚点只在实际送出的有界快照中校验，历史摘要只作为查找线索。 */
-internal data class SemanticQueryPlanningInputs(
-    val current: String, val recent: String, val history: String, val state: String,
-) {
-    fun sources(): Map<String, String> = linkedMapOf(
-        "current" to current, "recent" to recent, "history" to history, "state" to state,
-    )
+/** 独立于原启发式 query 的重写上下文：近期按角色排列的多轮对话 + 历史摘要 + 长期状态快照。 */
+internal data class SemanticQueryRewriteContext(
+    val turns: List<SemanticRewriteTurn>,
+    val historySummary: String = "",
+    val stateSnapshot: String = "",
+    val currentUserMessage: String = "",
+)
+
+internal const val MAX_REWRITE_QUERIES = 4
+internal const val MAX_REWRITE_INTENT_CHARS = 360
+internal const val MAX_REWRITE_QUERY_CHARS = 220
+
+private val THINK_BLOCK_REGEX = Regex("<think(?:ing)?\\b[\\s\\S]*?</think(?:ing)?>", RegexOption.IGNORE_CASE)
+private val FENCE_OPEN_REGEX = Regex("^```[a-zA-Z0-9_-]*\\s*")
+private val FENCE_CLOSE_REGEX = Regex("\\s*```$")
+private val LINE_PREFIX_REGEX = Regex("^\\s*(?:[-*•]\\s*)?(?:\\d+[.)、]\\s*)?")
+private val INTENT_LINE_REGEX = Regex("^INTENT\\s*[:：]\\s*(.+)$", RegexOption.IGNORE_CASE)
+private val QUERY_LINE_REGEX = Regex("^Q\\s*\\d*\\s*[:：]\\s*(.+)$", RegexOption.IGNORE_CASE)
+private val EMPTY_QUERY_SENTINELS = setOf("none", "null", "n/a", "无", "无需", "不需要", "无须检索")
+
+/**
+ * 构造发送给重写模型的消息序列：
+ * 开头唯一一条 system（系统指令 + 可选历史摘要 + 可选长期状态快照）+ 中间纯 user/assistant 多轮对话 + 结尾简短 user 收尾。
+ * 保持 system 仅在首条，兼容绝大多数第三方免费小模型渠道。
+ */
+internal fun buildSemanticQueryRewriteMessages(
+    context: SemanticQueryRewriteContext,
+    systemPrompt: String,
+    tailPrompt: String,
+): List<UIMessage> {
+    val history = semanticContextExcerpt(context.historySummary.trim(), 3500)
+    val state = semanticContextExcerpt(context.stateSnapshot.trim(), 3500)
+    val systemBody = buildString {
+        append(systemPrompt.trim())
+        if (history.isNotBlank()) {
+            append("\n\n[历史剧情摘要（当前窗口之前的前情线索）]\n")
+            append(history)
+        }
+        if (state.isNotBlank()) {
+            append("\n\n[已确认的长期剧情状态快照（含已滚出近期窗口的物品/场景/人物/未结计划，供解析模糊指代）]\n")
+            append(state)
+        }
+    }
+    val messages = mutableListOf(UIMessage.system(systemBody))
+    for (turn in context.turns) {
+        val text = turn.text.trim()
+        if (text.isBlank()) continue
+        messages += if (turn.role == "assistant") UIMessage.assistant(text) else UIMessage.user(text)
+    }
+    messages += UIMessage.user(tailPrompt.trim())
+    return messages
 }
 
-internal fun semanticQueryPlanningInputs(current: String, recent: String, history: String, state: String) =
-    SemanticQueryPlanningInputs(
-        semanticContextExcerpt(current, 6000), semanticContextExcerpt(recent, 2400),
-        semanticContextExcerpt(history, 4000), semanticContextExcerpt(state, 4000),
-    )
+private fun sanitizeRewriteText(raw: String, maxChars: Int): String = raw
+    .trim()
+    .trim('"', '\'', '“', '”', '‘', '’', '`')
+    .replace(Regex("\\s+"), " ")
+    .trim()
+    .take(maxChars)
 
-/** 严格 JSON；任一条非法时整次放弃，不使用部分不完整协议。空数组是合法空规划。 */
-internal fun parseSemanticQueryPlan(text: String, inputs: SemanticQueryPlanningInputs): SemanticQueryPlan {
-    fun string(value: JsonElement?): String =
-        (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: error("查询字段不是字符串")
-    return try {
-        require(text.length <= 16000)
-        val root = Json.parseToJsonElement(text) as? JsonObject ?: error("查询规划不是对象")
-        require(root.keys == setOf("queries"))
-        val queries = root["queries"] as? JsonArray ?: error("查询列表不是数组")
-        require(queries.size <= 2)
-        val sources = inputs.sources()
-        val result = queries.map { element ->
-            val query = element as? JsonObject ?: error("查询不是对象")
-            require(query.keys == setOf("text", "anchors"))
-            val value = string(query["text"]).trim()
-            require(value.isNotBlank() && value.length <= 240 && value != inputs.current.trim())
-            val anchors = query["anchors"] as? JsonArray ?: error("锚点不是数组")
-            require(anchors.size in 1..8)
-            anchors.forEach { element ->
-                val anchor = element as? JsonObject ?: error("锚点不是对象")
-                require(anchor.keys == setOf("source", "quote"))
-                val source = sources[string(anchor["source"])] ?: error("未知锚点来源")
-                val quote = string(anchor["quote"])
-                require(quote.count { it.isLetterOrDigit() } >= 2 &&
-                    !quote.contains("…（中间省略）…") &&
-                    quote.trim() !in setOf("这个", "那个", "这里", "那里", "然后", "继续", "好的", "嗯嗯"))
-                // 分片检查也排除引用省略标记的一部分、或跨越人为拼接边界的锚点。
-                require(source.split("\n…（中间省略）…\n").any { it.contains(quote) })
-            }
-            value
+/**
+ * 容错解析查询重写输出：
+ * 1. 先剥离 <think>/<thinking> 思维链与 Markdown 代码围栏，避免小模型输出思考块或代码块导致整次报废；
+ * 2. 优先按柏宝书行协议解析 `INTENT:` 与最多 4 条 `Q:`，单条超限或重复只跳过该条，不作废其余有效条；
+ * 3. 若未命中行协议，兼容回退解析 JSON（支持 `{"intent":"...","queries":["..."]}` 或对象数组）。
+ */
+internal fun parseSemanticQueryPlan(text: String, currentQuery: String = ""): SemanticQueryPlan {
+    if (text.length > 24_000) return SemanticQueryPlan(status = "invalid")
+    val cleaned = text
+        .replace("\r\n", "\n")
+        .replace('\r', '\n')
+        .replace(THINK_BLOCK_REGEX, "")
+        .trim()
+        .replace(FENCE_OPEN_REGEX, "")
+        .replace(FENCE_CLOSE_REGEX, "")
+        .trim()
+    if (cleaned.isBlank()) return SemanticQueryPlan(status = "invalid")
+
+    val currentTrimmed = currentQuery.trim()
+    var intent = ""
+    val queries = mutableListOf<String>()
+    val seen = mutableSetOf<String>()
+    var sawExplicitEmpty = false
+
+    fun addQuery(raw: String) {
+        if (queries.size >= MAX_REWRITE_QUERIES) return
+        val normalized = sanitizeRewriteText(raw, MAX_REWRITE_QUERY_CHARS)
+        if (normalized.isBlank()) return
+        if (normalized.lowercase() in EMPTY_QUERY_SENTINELS) {
+            sawExplicitEmpty = true
+            return
         }
-        require(result.distinct().size == result.size)
-        SemanticQueryPlan(result, if (result.isEmpty()) "empty" else "success")
-    } catch (_: Exception) {
-        SemanticQueryPlan(status = "invalid")
+        if (currentTrimmed.isNotEmpty() && normalized == currentTrimmed) return
+        if (seen.add(normalized.lowercase())) queries += normalized
+    }
+
+    // 1. 优先行协议（INTENT: / Q:）
+    for (rawLine in cleaned.lineSequence()) {
+        val line = rawLine.replace(LINE_PREFIX_REGEX, "").trim()
+        if (line.isBlank()) continue
+        INTENT_LINE_REGEX.matchEntire(line)?.let { match ->
+            val candidate = sanitizeRewriteText(match.groupValues[1], MAX_REWRITE_INTENT_CHARS)
+            if (candidate.isNotBlank() && candidate.lowercase() !in EMPTY_QUERY_SENTINELS) intent = candidate
+            continue
+        }
+        QUERY_LINE_REGEX.matchEntire(line)?.let { match ->
+            addQuery(match.groupValues[1])
+        }
+    }
+
+    // 2. JSON 兼容回退（模型偶尔输出 JSON 时仍可挽救）
+    if (intent.isBlank() && queries.isEmpty() && !sawExplicitEmpty && cleaned.startsWith("{")) {
+        val root = runCatching { Json.parseToJsonElement(cleaned) as? JsonObject }.getOrNull()
+        if (root != null) {
+            (root["intent"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let {
+                val candidate = sanitizeRewriteText(it, MAX_REWRITE_INTENT_CHARS)
+                if (candidate.isNotBlank() && candidate.lowercase() !in EMPTY_QUERY_SENTINELS) intent = candidate
+            }
+            val array = root["queries"] as? JsonArray
+            if (array != null) {
+                if (array.isEmpty()) sawExplicitEmpty = true
+                for (item in array) {
+                    val value = when (item) {
+                        is JsonPrimitive -> item.takeIf { it.isString }?.content
+                        is JsonObject -> (item["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        else -> null
+                    }
+                    if (value != null) addQuery(value)
+                }
+            }
+        }
+    }
+
+    return when {
+        queries.isNotEmpty() || intent.isNotBlank() -> SemanticQueryPlan(queries, "success", intent)
+        sawExplicitEmpty -> SemanticQueryPlan(emptyList(), "empty", "")
+        else -> SemanticQueryPlan(emptyList(), "invalid", "")
     }
 }
 

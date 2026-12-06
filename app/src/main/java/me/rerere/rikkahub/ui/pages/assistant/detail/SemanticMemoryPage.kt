@@ -141,9 +141,14 @@ fun SemanticMemoryPage(id: String, conversationId: String) {
         })
     }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
+            val narrativeState by vm.narrativeState.collectAsStateWithLifecycle()
+            val narrativeError by vm.narrativeStateError.collectAsStateWithLifecycle()
+            val summaryView by vm.summaryView.collectAsStateWithLifecycle()
+            val summaryError by vm.summaryError.collectAsStateWithLifecycle()
             TabRow(selectedTabIndex = page, containerColor = Color.Transparent) {
-                listOf("管理", "设置", "诊断", "做梦").forEachIndexed { index, label ->
-                    val icon = listOf(HugeIcons.Brain02, HugeIcons.Settings03, HugeIcons.Database02, HugeIcons.Moon02)[index]
+                listOf("管理", "状态", "设置", "诊断", "做梦").forEachIndexed { index, label ->
+                    val icon = listOf(HugeIcons.Brain02, HugeIcons.CheckList, HugeIcons.Settings03,
+                        HugeIcons.Database02, HugeIcons.Moon02)[index]
                     Tab(selected = page == index, onClick = { page = index }, text = { Text(label) },
                         icon = { Icon(icon, null, Modifier.size(20.dp)) })
                 }
@@ -174,7 +179,31 @@ fun SemanticMemoryPage(id: String, conversationId: String) {
                     onEdit = { memory -> isNew = false; editor = memory },
                     onDeleteRequest = { deleteIds = it },
                 )
-                1 -> assistant?.let { current ->
+                1 -> SemanticNarrativeStatePanel(
+                    view = narrativeState,
+                    error = narrativeError,
+                    config = assistant?.semanticMemory,
+                    assistantId = id,
+                    conversationId = conversationId,
+                    canUpdate = assistant?.semanticMemory?.enabled == true && !busy,
+                    onUpdate = { vm.dream() },
+                    onSources = { vm.inspectStateSources(it) },
+                    onLocate = { nodeId -> nav.navigate(Screen.Chat(conversationId, nodeId = nodeId)) },
+                    onOpenSettings = { page = 2 },
+                    summarySection = {
+                        SemanticSummaryForestSection(
+                            view = summaryView,
+                            error = summaryError,
+                            config = assistant?.semanticMemory,
+                            assistantId = id,
+                            conversationId = conversationId,
+                            canConsolidate = assistant?.semanticMemory?.enabled == true && !busy,
+                            onConsolidate = { vm.consolidateSummaries() },
+                            onOpenSettings = { page = 2 },
+                        )
+                    },
+                )
+                2 -> assistant?.let { current ->
                     SemanticSettingsPanel(
                         config = current.semanticMemory,
                         providers = settings.providers,
@@ -194,12 +223,12 @@ fun SemanticMemoryPage(id: String, conversationId: String) {
                         onImport = { importLauncher.launch(arrayOf("application/json", "text/plain")) },
                     )
                 }
-                2 -> SemanticDiagnosticsPanel(vm, all.size, busy)
-                3 -> SemanticDreamPanel(vm, dreamHistory, busy,
+                3 -> SemanticDiagnosticsPanel(vm, all.size, busy)
+                4 -> SemanticDreamPanel(vm, dreamHistory, busy,
                     enabled = assistant?.semanticMemory?.enabled == true,
                     narrativeEnabled = assistant?.semanticMemory?.narrativeStateEnabled == true,
                     automatic = assistant?.semanticMemory?.dream?.automatic == true,
-                    onLocateStateSource = { nodeId -> nav.navigate(Screen.Chat(conversationId, nodeId = nodeId)) },
+                    onOpenStateTab = { page = 1 },
                     openSettings = { nav.navigate(Screen.SemanticDreamSettings(id)) })
             }
         }
@@ -656,7 +685,7 @@ private fun SemanticDreamPanel(
     enabled: Boolean,
     narrativeEnabled: Boolean,
     automatic: Boolean,
-    onLocateStateSource: (String) -> Unit,
+    onOpenStateTab: () -> Unit,
     openSettings: () -> Unit,
 ) {
     val schedule by vm.dreamSchedule.collectAsStateWithLifecycle()
@@ -776,10 +805,13 @@ private fun SemanticDreamPanel(
                 }
             }
         }
-        SemanticNarrativeStatePanel(view = narrativeState, error = narrativeError,
-            enabled = narrativeEnabled, automatic = automatic, canUpdate = enabled && !busy,
-            onUpdate = { vm.dream() }, onSources = { vm.inspectStateSources(it) },
-            onLocate = onLocateStateSource)
+        SemanticNarrativeStateOverviewCard(
+            view = narrativeState,
+            error = narrativeError,
+            enabled = narrativeEnabled,
+            automatic = automatic,
+            onOpenStateTab = onOpenStateTab,
+        )
         CardGroup(modifier = Modifier.fillMaxWidth(), title = { Text("设置") }) {
             item(
                 onClick = openSettings,
@@ -853,9 +885,46 @@ private fun SemanticSettingsPanel(
                 Switch(checked = config.narrativeStateEnabled,
                     onCheckedChange = { enabled -> configure { it.copy(narrativeStateEnabled = enabled) } })
             }
-            Text("默认关闭；人物、关系、物品、约定和场景状态随做梦更新。" +
-                "自动做梦未开启时，在「做梦」页手动点更新；首次补旧库状态不会重复生成旧回忆。",
+            Text("默认关闭；人物、关系、物品、约定和场景状态随做梦更新，以紧凑自然语言简报按在场/可达分档注入。" +
+                "可在独立「状态」页分栏查看并预览实际注入简报；首次补旧库状态不会重复生成旧回忆。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (config.narrativeStateEnabled) {
+                NumberSetting("状态简报独立预算（token，128—4000）", config.narrativeStateTokenBudget.toString()) { raw ->
+                    raw.toIntOrNull()?.takeIf { it in 128..4000 }?.let { budget ->
+                        configure { it.copy(narrativeStateTokenBudget = budget) }
+                    }
+                }
+            }
+            HorizontalDivider()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("可逆分级摘要森林（L0 → L1 → L2）", Modifier.weight(1f))
+                Switch(checked = config.tieredSummaryEnabled,
+                    onCheckedChange = { enabled -> configure { it.copy(tieredSummaryEnabled = enabled) } })
+            }
+            Text("默认关闭；每次做梦顺带产出 1 条 L0 摘要，达阈值后自动压缩成 L1/L2，仅对滚出当前窗口的历史注入聊天顶部，底层永不删除。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (config.tieredSummaryEnabled) {
+                NumberSetting("分级摘要独立预算（token，150—4000）", config.tieredSummaryTokenBudget.toString()) { raw ->
+                    raw.toIntOrNull()?.takeIf { it in 150..4000 }?.let { budget ->
+                        configure { it.copy(tieredSummaryTokenBudget = budget) }
+                    }
+                }
+                Text("L1／L2 压缩模型（可选第三方小模型）", style = MaterialTheme.typography.labelMedium)
+                ModelSelector(modelId = config.tieredSummaryModelId, providers = providers, type = ModelType.CHAT,
+                    onSelect = { model -> configure { it.copy(tieredSummaryModelId = model.id) } })
+                TextButton(onClick = { configure { it.copy(tieredSummaryModelId = null) } }) {
+                    Text("默认跟随做梦／聊天模型")
+                }
+                SemanticIntSlider("保留最新未压缩 L0 批数", config.tieredSummaryKeepRecentL0, 0..6) { value ->
+                    configure { it.copy(tieredSummaryKeepRecentL0 = value) }
+                }
+                SemanticIntSlider("每批压缩 L0 → L1 条数", config.tieredSummaryL1BatchSize, 2..12) { value ->
+                    configure { it.copy(tieredSummaryL1BatchSize = value) }
+                }
+                SemanticIntSlider("每批压缩 L1 → L2 条数", config.tieredSummaryL2BatchSize, 2..10) { value ->
+                    configure { it.copy(tieredSummaryL2BatchSize = value) }
+                }
+            }
         }
         SemanticMemorySection("Embedding 模型", HugeIcons.AiMagic) {
             ModelSelector(modelId = config.embeddingModelId, providers = providers, type = ModelType.EMBEDDING,
@@ -884,13 +953,40 @@ private fun SemanticSettingsPanel(
             Text("默认开启；有完整上文且未明确换题时，额外生成一个 Embedding 查询向量，会增加用量。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("辅助查询规划", Modifier.weight(1f))
+                Text("独立查询重写（INTENT + 多路短句）", Modifier.weight(1f))
                 Switch(checked = config.queryPlanningEnabled,
                     onCheckedChange = { enabled -> configure { it.copy(queryPlanningEnabled = enabled) } })
             }
-            Text("默认关闭；开启后每轮最多多一次做梦模型的辅助调用，生成最多两条查找线索。" +
-                "可能增加等待和模型、向量检索用量；规划失败时沿用普通召回。",
+            Text("默认关闭；与原有启发式查询独立，把近期多轮对话、历史摘要与长期状态交给重写模型，" +
+                "生成重排意图 INTENT 与最多 4 条短句 Q。重写成功时直接用 Q 多路向量检索并用 INTENT 重排（不再混入原消息噪声）；" +
+                "重写失败、为空或向量异常时自动回退原有基线召回。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (config.queryPlanningEnabled) {
+                Text("查询重写模型（可选第三方免费小模型）", style = MaterialTheme.typography.labelMedium)
+                ModelSelector(modelId = config.queryRewriteModelId, providers = providers, type = ModelType.CHAT,
+                    onSelect = { model -> configure { it.copy(queryRewriteModelId = model.id) } })
+                TextButton(onClick = { configure { it.copy(queryRewriteModelId = null) } }) {
+                    Text("默认跟随做梦／聊天模型")
+                }
+                val rewriteOwner = providers.firstOrNull { provider ->
+                    provider.models.any { it.id == config.queryRewriteModelId && it.type == ModelType.CHAT }
+                }
+                val rewriteModel = rewriteOwner?.models?.firstOrNull { it.id == config.queryRewriteModelId }
+                Text(when {
+                    config.queryRewriteModelId == null -> "当前未单独指定，自动回退做梦模型或默认聊天模型。"
+                    rewriteOwner == null || !rewriteOwner.enabled || rewriteModel?.providerOverwrite?.enabled == false ->
+                        "所选重写模型已失效或提供商已禁用，请重新选择。"
+                    else -> "当前重写模型：${rewriteModel?.displayName?.ifBlank { rewriteModel.modelId }}"
+                }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("重写短句同时参与 BM25 词法检索", Modifier.weight(1f))
+                    Switch(checked = config.queryRewriteUseLexical,
+                        onCheckedChange = { enabled -> configure { it.copy(queryRewriteUseLexical = enabled) } })
+                }
+                Text("默认关闭（重写出的自然语言短句仅走向量检索，避免查询问句给 BM25 带来噪声）；" +
+                    "开启后与向量混合，可在诊断页对照命中差异。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("回忆原文补充", Modifier.weight(1f))
                 Switch(checked = config.sourceExpansionEnabled,
@@ -1193,11 +1289,14 @@ private fun SemanticDiagnosticsPanel(vm: SemanticMemoryVM, windowTotal: Int, bus
                         Text("规划开启后，本次测试也可能多一次辅助调用；失败沿用普通召回。",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         recallQueryPlan?.let { plan ->
-                            Text("查询规划：${semanticQueryPlanningStatusLabel(plan.status)} · " +
-                                "辅助查询 ${plan.queries.size} 条 · 新增候选 $recallPlannedCandidates 条",
+                            Text("查询重写：${semanticQueryPlanningStatusLabel(plan.status)} · " +
+                                "短句 ${plan.queries.size} 条 · 新增候选 $recallPlannedCandidates 条",
                                 style = MaterialTheme.typography.labelMedium)
+                            if (plan.intent.isNotBlank()) {
+                                Text("场景意图（INTENT）：${plan.intent}", style = MaterialTheme.typography.bodySmall)
+                            }
                             plan.queries.forEachIndexed { index, text ->
-                                Text("辅助查询 ${index + 1}：$text", style = MaterialTheme.typography.bodySmall)
+                                Text("重写查询 ${index + 1}：$text", style = MaterialTheme.typography.bodySmall)
                             }
                         }
                         recallResult?.let { result ->
@@ -1209,6 +1308,12 @@ private fun SemanticDiagnosticsPanel(vm: SemanticMemoryVM, windowTotal: Int, bus
                                 result.filters["jev_rerank_pool"]?.let { " · 重排 " + it + " 条" }.orEmpty(),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (recallQueryPlan?.queries?.isNotEmpty() == true) {
+                                Text("重写路线：" + (if (result.plannedUseLexical) "向量+BM25" else "纯向量") +
+                                    " · 词法 " + result.plannedLexicalCandidates + " · 向量 " + result.plannedVectorCandidates,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                             Text("助手辅助：" + (if (result.assistantWeight > 0.0) "已参与" else "未参与") +
                                 " · 词法 " + result.assistantLexicalCandidates + " · 向量 " +
                                 result.assistantVectorCandidates + " · 参与权重 " + "%.1f".format(result.assistantWeight),

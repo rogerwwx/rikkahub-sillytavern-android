@@ -63,6 +63,8 @@ class SemanticMemoryVM(
     val dreamHistory = MutableStateFlow<SemanticDreamHistory?>(null)
     val narrativeState = MutableStateFlow<SemanticStateView?>(null)
     val narrativeStateError = MutableStateFlow<String?>(null)
+    val summaryView = MutableStateFlow<SemanticSummaryView?>(null)
+    val summaryError = MutableStateFlow<String?>(null)
     val sourcePreview = MutableStateFlow<String?>(null)
     private var importRunner: Job? = null
 
@@ -154,18 +156,46 @@ class SemanticMemoryVM(
             ?.let { "assistant: $it" }.orEmpty()
         val state = if (config.narrativeStateEnabled) dreamManager.narrativeState(assistantId, conversationId) else null
         val safeState = semanticNarrativePreviewSafe(state, config.narrativeStateEnabled, assistantId, conversationId)
-        val statePreview = if (safeState) planSemanticStateInjection(checkNotNull(state), text,
-            config.dream.normalized().injectionTokenBudget) else null
+        val normalizedConfig = config.normalized()
+        val statePreview = if (safeState) planSemanticStateInjection(
+            view = checkNotNull(state),
+            query = text,
+            totalTokenBudget = normalizedConfig.dream.injectionTokenBudget,
+            dedicatedStateBudget = normalizedConfig.narrativeStateTokenBudget,
+            hasCoverageGap = state.pendingMessages > 0,
+        ) else null
         val stateNotice = when {
             !config.narrativeStateEnabled -> "状态预览已关闭。"
-            !safeState -> "状态覆盖尚有缺口或来源未确认；本次不给查询规划状态，也不预览旧状态注入。"
+            !safeState -> "尚无已覆盖的状态检查点或来源前缀已变化；暂不提供状态预览与重写快照。"
+            state != null && state.pendingMessages > 0 ->
+                "状态已覆盖前 ${state.checkpoint.coveredCount} 条原文（另有 ${state.pendingMessages} 条较新原文未更新），简报已标注边界提示。"
             else -> "状态已覆盖当前原文；这里只预览预算，不代表已发送或事实无误。"
         }
-        val queryPlan = queryPlanner.plan(assistantId, conversationId, current = text, recent = recentContext,
-            history = "", stateText = statePreview?.prompt.orEmpty(), settings = config)
+        val rewriteTurns = buildList {
+            if (previous.isNotBlank()) add(SemanticRewriteTurn("assistant", previous))
+            add(SemanticRewriteTurn("user", text))
+        }
+        val queryPlan = queryPlanner.plan(
+            assistantId = assistantId,
+            conversationId = conversationId,
+            turns = rewriteTurns,
+            history = "",
+            stateText = if (safeState) renderSemanticStateForRewrite(state) else "",
+            settings = config,
+            currentUserMessage = text,
+        )
         val base = repository.recall(assistantId, conversationId, text, config, sideEffects = false,
             previousAssistantMessage = previous, plannedQueries = queryPlan.queries)
-        val reranked = jevAssist.rerankRecall(assistantId, conversationId, text, recentContext, config, base)
+        val reranked = jevAssist.rerankRecall(
+            assistantId = assistantId,
+            conversationId = conversationId,
+            query = text,
+            recentContext = recentContext,
+            settings = config,
+            result = base,
+            rewrittenIntent = queryPlan.intent.ifBlank { queryPlan.queries.firstOrNull().orEmpty() },
+            stateBrief = if (safeState) renderSemanticStateBriefForRerank(state) else "",
+        )
         val sources = if (config.sourceExpansionEnabled) dreamManager.sourceMessages(assistantId, conversationId) else emptyList()
         // 读取来源后才检查 live 配置；网络等待或来源维护造成版本变化时不展示旧预览。
         val validity = inspectSemanticSourceRequest(config, revision, sourceRevision,
@@ -224,6 +254,13 @@ class SemanticMemoryVM(
     fun cancelDream() = viewModelScope.launch { dreamScheduler.cancel(assistantId, conversationId = conversationId) }
 
     fun retryDreamEmbedding() = action { dreamManager.retryEmbedding(assistantId, conversationId); refreshDiagnostics() }
+
+    fun consolidateSummaries() = action {
+        val created = dreamManager.consolidateSummaries(assistantId, conversationId)
+        message.value = if (created > 0) "已生成 $created 条上层压缩摘要（L1／L2），底层 L0 完整保留"
+        else "当前未达到 L1／L2 压缩条件（或尚未开启分级摘要）"
+        refreshDiagnostics()
+    }
 
     fun organizeSelected() = action {
         val result = dreamManager.organize(assistantId, conversationId, selected.value.toList())
@@ -328,6 +365,14 @@ class SemanticMemoryVM(
         catch (_: Exception) {
             narrativeState.value = null
             narrativeStateError.value = "状态读取失败，请重试；当前未展示旧状态。"
+        }
+        try {
+            summaryView.value = dreamManager.summaryView(assistantId, conversationId)
+            summaryError.value = null
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) {
+            summaryView.value = null
+            summaryError.value = "分级摘要读取失败，请重试。"
         }
         val items = repository.list(assistantId, conversationId)
         val config = repository.assistantSettings(assistantId)
