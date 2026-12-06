@@ -141,7 +141,7 @@ class RescueVM(
         val remaining = ForeignBackupCompat.decodeMessages(entity.messages, JsonInstant)
             .filterNot { it.id.toString() == message.messageId }
         if (remaining.isEmpty()) {
-            messageNodeDAO.deleteById(entity.id)
+            messageNodeDAO.deleteById(conversationId.toString(), entity.id)
         } else {
             messageNodeDAO.update(
                 entity.copy(
