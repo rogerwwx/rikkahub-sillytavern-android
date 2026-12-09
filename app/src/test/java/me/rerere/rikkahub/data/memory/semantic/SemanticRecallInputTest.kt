@@ -193,7 +193,8 @@ class SemanticRecallInputTest {
             assertFalse(input.retrievalQuery.contains("CHECKPOINT"))
             assertTrue(input.recentContext.length <= 1200)
             val rerankContext = semanticRerankContext(input.currentUserMessage, input.recentContext)
-            assertTrue(rerankContext.contains(input.recentContext))
+            assertTrue(rerankContext.contains(input.recentContext.removePrefix("assistant: ")))
+            assertTrue(rerankContext.contains("当前扮演角色"))
         }
     }
 

@@ -770,6 +770,6 @@ private fun assistantEvidenceJson(evidence: SemanticQueryEvidence?): kotlinx.ser
 fun SemanticRecallResult.prompt(): String = if (hits.isEmpty()) "" else buildString {
     appendLine(SEMANTIC_PROMPT_HEADER)
     hits.distinctBy { it.memory.id }.forEach { hit ->
-        appendLine("[${hit.memory.id} / ${hit.memory.type} / v${hit.memory.contentVersion}] ${hit.memory.content}")
+        appendLine(semanticPromptLine(hit))
     }
 }

@@ -11,12 +11,13 @@ data class SemanticQueryPlan(
     val intent: String = "",
 )
 
-/** 独立于原启发式 query 的重写上下文：近期按角色排列的多轮对话 + 历史摘要 + 长期状态快照。 */
+/** 独立于原启发式 query 的重写上下文：近期按角色排列的多轮对话 + 历史摘要 + 长期状态快照 + 双“我”身份映射。 */
 internal data class SemanticQueryRewriteContext(
     val turns: List<SemanticRewriteTurn>,
     val historySummary: String = "",
     val stateSnapshot: String = "",
     val currentUserMessage: String = "",
+    val identity: SemanticRpIdentity = SemanticRpIdentity(),
 )
 
 internal const val MAX_REWRITE_QUERIES = 4
@@ -33,18 +34,25 @@ private val EMPTY_QUERY_SENTINELS = setOf("none", "null", "n/a", "无", "无需"
 
 /**
  * 构造发送给重写模型的消息序列：
- * 开头唯一一条 system（系统指令 + 可选历史摘要 + 可选长期状态快照）+ 中间纯 user/assistant 多轮对话 + 结尾简短 user 收尾。
- * 保持 system 仅在首条，兼容绝大多数第三方免费小模型渠道。
+ * - 首条唯一 system：系统指令 + 身份映射（含可选对方 Persona）+ 可选历史摘要 + 可选长期状态快照；
+ * - 末条唯一 user：带明确说话人前缀的近期对话剧本 + 收尾输出要求。
+ * 既避免连续两条 user 消息导致渠道报错，也彻底消除“双方都自称‘我’”在裸 user/assistant 轮次下的人称粘连与误续写。
  */
 internal fun buildSemanticQueryRewriteMessages(
     context: SemanticQueryRewriteContext,
     systemPrompt: String,
     tailPrompt: String,
 ): List<UIMessage> {
+    val identity = context.identity
+    val mapping = identity.mappingBlock(includePersona = true, maxPersonaChars = 500)
     val history = semanticContextExcerpt(context.historySummary.trim(), 3500)
     val state = semanticContextExcerpt(context.stateSnapshot.trim(), 3500)
     val systemBody = buildString {
         append(systemPrompt.trim())
+        if (mapping.isNotBlank()) {
+            append("\n\n")
+            append(mapping)
+        }
         if (history.isNotBlank()) {
             append("\n\n[历史剧情摘要（当前窗口之前的前情线索）]\n")
             append(history)
@@ -54,14 +62,23 @@ internal fun buildSemanticQueryRewriteMessages(
             append(state)
         }
     }
-    val messages = mutableListOf(UIMessage.system(systemBody))
-    for (turn in context.turns) {
+    val assistantSpeaker = if (identity.characterName.isNotBlank()) "${identity.characterName}（当前扮演角色）" else "当前扮演角色"
+    val userSpeaker = if (identity.userName.isNotBlank()) "${identity.userName}（对方角色）" else "对方角色"
+    val transcript = context.turns.mapNotNull { turn ->
         val text = turn.text.trim()
-        if (text.isBlank()) continue
-        messages += if (turn.role == "assistant") UIMessage.assistant(text) else UIMessage.user(text)
+        if (text.isBlank()) return@mapNotNull null
+        val speaker = if (turn.role == "assistant") assistantSpeaker else userSpeaker
+        "$speaker：$text"
+    }.joinToString("\n\n")
+    val userBody = buildString {
+        if (transcript.isNotBlank()) {
+            appendLine("[近期对话（按时间先后排列，每段前缀已标明真实说话人，双方正文中均可能自称“我”）]")
+            appendLine(transcript)
+            appendLine()
+        }
+        append(tailPrompt.trim())
     }
-    messages += UIMessage.user(tailPrompt.trim())
-    return messages
+    return listOf(UIMessage.system(systemBody), UIMessage.user(userBody))
 }
 
 private fun sanitizeRewriteText(raw: String, maxChars: Int): String = raw

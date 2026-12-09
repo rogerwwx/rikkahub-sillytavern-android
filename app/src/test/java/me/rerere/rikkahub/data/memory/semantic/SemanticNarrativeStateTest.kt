@@ -130,9 +130,11 @@ class SemanticNarrativeStateTest {
         assertTrue(cleared.entries.single().sources.any { it.evidenceId == next.evidence.last().evidenceId })
         assertTrue(renderSemanticStateForExtraction(cleared).contains("cleared"))
         val injection = planSemanticStateInjection(SemanticStateView(cleared, history, 0), "", 1000)
-        assertTrue(injection.prompt.contains("已解除/撤销"))
-        assertTrue(injection.prompt.contains("已失效旧值「${state.entries.single().value}」"))
+        assertTrue(injection.prompt.contains("已经过去"))
+        assertTrue(injection.prompt.contains("（${state.entries.single().value}）"))
+        assertTrue(injection.prompt.contains("眼下不再如此"))
         assertFalse(injection.prompt.contains("\"status\""))
+        assertFalse(injection.prompt.contains("[已解除/撤销]"))
         assertEquals(listOf(cleared.entries.single().id), injection.entryIds)
     }
     @Test fun `only four most recent closures are eligible while active cells have priority`() {
@@ -147,7 +149,7 @@ class SemanticNarrativeStateTest {
         assertEquals(5, injection.entryIds.size)
         assertEquals(2, injection.skipped)
         assertEquals(cleared.entries.single { it.status == "active" }.id, injection.entryIds.first())
-        assertEquals(4, Regex("已解除/撤销").findAll(injection.prompt).count())
+        assertEquals(4, Regex("眼下不再如此").findAll(injection.prompt).count())
     }
     @Test fun `promise entry defaults to open`() {
         val state = first()
@@ -174,7 +176,7 @@ class SemanticNarrativeStateTest {
         val opening = window(turns = 1)
         val state = apply(empty(), opening, add(opening, kind = "promise"))
         val next = window(covered = 1)
-        for ((outcome, label) in listOf("done" to "已完成", "cancelled" to "已取消", "failed" to "已失败")) {
+        for ((outcome, label) in listOf("done" to "已经完成", "cancelled" to "已经取消", "failed" to "已经失败")) {
             val closed = apply(state, next, change(state, next, "resolve", null, outcome, "剧情确认结案"))
             assertEquals(closed, selectSemanticStateCheckpoint(assistant, conversation, listOf(closed), history))
             assertTrue(planSemanticStateInjection(SemanticStateView(closed, history, 0), "", 2000).prompt.contains(label))
@@ -333,7 +335,7 @@ class SemanticNarrativeStateTest {
         reject { planSemanticStateInjection(SemanticStateView(state, changed, 4), "", 1000) }
     }
 
-    @Test fun `scene tree reachability and four tier character presence shape natural language briefing`() {
+    @Test fun `scene tree reachability and four tier character presence project into natural first person awareness`() {
         val opening = window()
         val state = apply(empty(), opening,
             SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "scene",
@@ -351,26 +353,40 @@ class SemanticNarrativeStateTest {
                 subject = "旧铁箱", facet = "物品", value = "装有密信与封印", owner = "顾辰", qty = 1,
                 carried = false, location = "北山古宅"),
             SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "character",
+                subject = "林夏", facet = "左腕伤势", value = "刚包扎好", important = true),
+            SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "character",
                 subject = "顾辰", facet = "状态", value = "左肩包扎", important = true, follow = true),
             SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "character",
                 subject = "陈掌柜", facet = "身份", value = "药铺老板", location = "药铺"),
+            SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "relationship",
+                subject = "林夏与顾辰", facet = "关系", value = "互相信任的搭档"),
             SemanticStateChange("set", listOf(opening.evidence.last().evidenceId), kind = "promise",
                 subject = "林夏", facet = "归还钥匙", value = "查完档案室后归还顾辰", subkind = "plan", targetTime = "明晚"),
         )
         val view = SemanticStateView(state, history, 2)
-        val injection = planSemanticStateInjection(view, "嗯", 1000, dedicatedStateBudget = 800, hasCoverageGap = true)
-        assertTrue(injection.prompt.contains("其后尚有 2 条较新原文未更新进状态"))
-        assertTrue(injection.prompt.contains("当前地点：归雁客栈二楼"))
-        assertTrue(injection.prompt.contains("在场：林夏、顾辰"))
-        assertTrue(injection.prompt.contains("[物品] 银钥匙 ×1[林夏]（随身）：可开启地下档案室"))
-        assertTrue(injection.prompt.contains("[他处寄存] 旧铁箱 ×1[顾辰]（存:北山古宅）"))
+        val identity = SemanticRpIdentity(characterName = "林夏", userName = "顾辰")
+        val injection = planSemanticStateInjection(
+            view, "嗯", 1000, dedicatedStateBudget = 800, hasCoverageGap = true, identity = identity,
+        )
+        assertTrue(injection.prompt.contains("其后还有 2 条更新的对话尚未收进这份近况"))
+        assertTrue(injection.prompt.contains("我在王都、城西区的归雁客栈二楼"))
+        assertTrue(injection.prompt.contains("身边在场的有顾辰"))
+        assertFalse(injection.prompt.contains("身边在场的有林夏"))
+        assertTrue(injection.prompt.contains("我自己的左腕伤势：刚包扎好"))
+        assertTrue(injection.prompt.contains("手边物件：银钥匙，带在我身上——可开启地下档案室"))
+        assertTrue(injection.prompt.contains("不在手边：顾辰的旧铁箱还留在北山古宅"))
         assertFalse(injection.prompt.contains("装有密信与封印"))
-        assertTrue(injection.prompt.contains("[核心角色] 顾辰"))
-        assertTrue(injection.prompt.contains("[同区域] 陈掌柜"))
-        assertTrue(injection.prompt.contains("[未结约定]") && injection.prompt.contains("目标时间：明晚"))
-        assertFalse(injection.prompt.contains("\"kind\""))
+        assertTrue(injection.prompt.contains("顾辰的状态：左肩包扎（正跟着我）"))
+        assertTrue(injection.prompt.contains("附近的陈掌柜：身份是药铺老板"))
+        assertTrue(injection.prompt.contains("关系上，我与顾辰：互相信任的搭档"))
+        assertTrue(injection.prompt.contains("心里还记着的事：我这边，归还钥匙——查完档案室后归还顾辰（大约在明晚）"))
+        for (machineTag in listOf("\"kind\"", "[物品]", "[他处寄存]", "[核心角色]", "[未结约定]", "[记忆简报")) {
+            assertFalse("不应向主聊天暴露账本标签: $machineTag", injection.prompt.contains(machineTag))
+        }
         val brief = renderSemanticStateBriefForRerank(view)
         assertTrue(brief.contains("归雁客栈二楼") && brief.contains("林夏、顾辰"))
-        assertTrue(renderSemanticStateForRewrite(view).contains("银钥匙"))
+        val rewriteState = renderSemanticStateForRewrite(view)
+        assertTrue(rewriteState.contains("银钥匙") && rewriteState.contains("林夏"))
+        assertFalse(rewriteState.contains("这是你眼下心里有数的近况"))
     }
 }

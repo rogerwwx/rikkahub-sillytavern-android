@@ -4,12 +4,16 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.context.estimateTextTokens
 
+/** 将状态近况块与语义回忆块以空行分隔拼装，保持两段各自可独立精确匹配与审计。 */
+internal fun combineSemanticNarrativePrompts(statePrompt: String?, sourcePrompt: String?): String =
+    listOf(statePrompt.orEmpty(), sourcePrompt.orEmpty()).filter { it.isNotBlank() }.joinToString("\n\n")
+
 /** 状态独立于来源计划，来源剪枝重建摘要时不会丢失状态。 */
 internal data class SemanticNarrativeRequestPlan(
     val state: SemanticStateInjection?,
     val source: SemanticSourceRecallPlan,
 ) {
-    val prompt: String get() = state?.prompt.orEmpty() + source.prompt
+    val prompt: String get() = combineSemanticNarrativePrompts(state?.prompt, source.prompt)
     val estimatedTokens: Int get() = estimateTextTokens(prompt)
 }
 
@@ -22,6 +26,7 @@ internal fun planSemanticNarrativeRequest(
     conversationId: String,
     messages: List<DreamMessage> = emptyList(),
     query: String = "",
+    identity: SemanticRpIdentity = SemanticRpIdentity(),
 ): SemanticNarrativeRequestPlan {
     val normalized = settings.normalized()
     val stateBudget = normalized.narrativeStateTokenBudget
@@ -30,7 +35,7 @@ internal fun planSemanticNarrativeRequest(
             estimateTextTokens(it.prompt) <= stateBudget
     }?.let { it.copy(estimatedTokens = estimateTextTokens(it.prompt)) }
     val source = planSemanticSourceRecall(recalled, normalized, assistantId, conversationId,
-        messages = messages, query = query)
+        messages = messages, query = query, identity = identity)
     return SemanticNarrativeRequestPlan(acceptedState, source)
 }
 

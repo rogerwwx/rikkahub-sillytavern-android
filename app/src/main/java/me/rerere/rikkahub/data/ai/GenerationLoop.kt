@@ -59,11 +59,13 @@ import me.rerere.rikkahub.data.memory.semantic.SemanticStateView
 import me.rerere.rikkahub.data.memory.semantic.SemanticStateInjection
 import me.rerere.rikkahub.data.memory.semantic.SemanticNarrativeRequestPlan
 import me.rerere.rikkahub.data.memory.semantic.auditSemanticNarrativeState
+import me.rerere.rikkahub.data.memory.semantic.combineSemanticNarrativePrompts
 import me.rerere.rikkahub.data.memory.semantic.finalizeSemanticNarrativeRequest
 import me.rerere.rikkahub.data.memory.semantic.planSemanticNarrativeRequest
 import me.rerere.rikkahub.data.memory.semantic.planSemanticStateInjection
 import me.rerere.rikkahub.data.memory.semantic.renderSemanticStateBriefForRerank
 import me.rerere.rikkahub.data.memory.semantic.renderSemanticStateForRewrite
+import me.rerere.rikkahub.data.memory.semantic.resolveSemanticRpIdentity
 import me.rerere.rikkahub.data.memory.semantic.semanticStatePrefixHash
 import me.rerere.rikkahub.data.memory.semantic.semanticStateTailVisible
 import me.rerere.rikkahub.data.memory.semantic.inspectSemanticNarrativeAttempt
@@ -412,6 +414,7 @@ class GenerationLoop(
     var semanticStateReadFailed = false
     var semanticPreparationStale = false
     val frozenSemanticSourceRevision = conversationRepo.sourceRevision()
+    val semanticRpIdentity = resolveSemanticRpIdentity(assistant, settings)
     val semanticInput = buildSemanticRecallInput(messages, assistant.contextMessageLimit)
     val semanticBoundaryId = semanticSourceRequestBoundary(messages)
     val semanticBoundaryMessage = messages.lastOrNull { it.id.toString() == semanticBoundaryId }
@@ -471,6 +474,7 @@ class GenerationLoop(
                 activeWindowMessageIds = activeIds,
                 tokenBudget = normalized.tieredSummaryTokenBudget,
                 minEligiblePosition = minEligiblePos,
+                identity = semanticRpIdentity,
             ).takeIf { it.prompt.isNotBlank() }
         } catch (cancel: CancellationException) {
             throw cancel
@@ -495,7 +499,8 @@ class GenerationLoop(
             if (config.narrativeStateEnabled || config.queryPlanningEnabled)
                 conversationRepo.sourceRevision().toString() else "",
             if (config.queryPlanningEnabled) semanticInput.historySummary else "",
-            if (config.queryPlanningEnabled) semanticInput.rewriteTurns.joinToString("\n") { "${it.role}:${it.text}" } else "")
+            if (config.queryPlanningEnabled) semanticInput.rewriteTurns.joinToString("\n") { "${it.role}:${it.text}" } else "",
+            semanticRpIdentity.cacheKey())
         return dependency.joinToString("") { "${it.length}:$it" }
     }
     suspend fun baselineSemanticRecall(config: SemanticMemorySettings): SemanticPreparedRecall? {
@@ -505,7 +510,8 @@ class GenerationLoop(
                 semanticInput.retrievalQuery, config, previousAssistantMessage = semanticInput.previousAssistantMessage)
             semanticJevAssist.rerankRecall(assistant.id.toString(), conversationId.toString(),
                 semanticInput.currentUserMessage, semanticInput.recentContext, config, recalled,
-                stateBrief = renderSemanticStateBriefForRerank(semanticState))
+                stateBrief = renderSemanticStateBriefForRerank(semanticState),
+                identity = semanticRpIdentity)
         })
     }
     for (stepIndex in 0 until maxSteps) {
@@ -550,7 +556,8 @@ class GenerationLoop(
                                     semanticTieredSummary?.prompt.orEmpty().take(1500)
                                 },
                                 stateText = plannerState,
-                                settings = semanticConfig, currentUserMessage = semanticInput.currentUserMessage)
+                                settings = semanticConfig, currentUserMessage = semanticInput.currentUserMessage,
+                                identity = semanticRpIdentity)
                             semanticPlanningRevision = revision
                         }
                         semanticRecall = if (semanticInput.retrievalQuery.isBlank()) null else {
@@ -563,7 +570,8 @@ class GenerationLoop(
                                 semanticInput.currentUserMessage, semanticInput.recentContext,
                                 semanticConfig, recalled,
                                 rewrittenIntent = semanticQueryPlan.intent.ifBlank { semanticQueryPlan.queries.firstOrNull().orEmpty() },
-                                stateBrief = renderSemanticStateBriefForRerank(semanticState))
+                                stateBrief = renderSemanticStateBriefForRerank(semanticState),
+                                identity = semanticRpIdentity)
                             reranked
                         }
                         semanticRevision = revision
@@ -1238,6 +1246,7 @@ class GenerationLoop(
                 window.messages
             }
         } else emptyList()
+        val requestRpIdentity = resolveSemanticRpIdentity(assistant, settings)
         var selectedSemanticRecall = semanticRecall
         var expectedSemanticRevision = semanticRevision
         var activeSemanticState = semanticState?.let {
@@ -1248,6 +1257,7 @@ class GenerationLoop(
                 totalTokenBudget = normalizedSemantic.dream.injectionTokenBudget,
                 dedicatedStateBudget = normalizedSemantic.narrativeStateTokenBudget,
                 hasCoverageGap = it.pendingMessages > 0,
+                identity = requestRpIdentity,
             )
         }?.takeIf { it.prompt.isNotBlank() }
         var usesPlannedQueries = semanticUsesPlannedQueries
@@ -1258,7 +1268,8 @@ class GenerationLoop(
             val config = if (allowSources) assistant.semanticMemory
                 else assistant.semanticMemory.copy(sourceExpansionEnabled = false)
             val combined = planSemanticNarrativeRequest(state, recalled, config, assistant.id.toString(),
-                conversationId?.toString().orEmpty(), messages = sourceMessages, query = semanticQuery)
+                conversationId?.toString().orEmpty(), messages = sourceMessages, query = semanticQuery,
+                identity = requestRpIdentity)
             activeSemanticState = combined.state
             return combined.source.copy(filters = combined.source.filters + boundaryFilters +
                 (if (semanticStateReadFailed) mapOf("state_read_failed" to 1) else emptyMap()) +
@@ -1266,7 +1277,7 @@ class GenerationLoop(
         }
         var semanticPlan = buildSemanticPlan(activeSemanticState)
         suspend fun transformRequest(plan: SemanticSourceRecallPlan?, state: SemanticStateInjection? = activeSemanticState): List<UIMessage> =
-            injectSemanticPrompt(requestBase, state?.prompt.orEmpty() + plan?.prompt.orEmpty(), assistant.semanticMemory, limitedChat.size,
+            injectSemanticPrompt(requestBase, combineSemanticNarrativePrompts(state?.prompt, plan?.prompt), assistant.semanticMemory, limitedChat.size,
                 authorNotePosition = settings.authorNotePosition, authorNoteDepth = settings.authorNoteDepth).transforms(
                 transformers = transformers,
                 context = context,

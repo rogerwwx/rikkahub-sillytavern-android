@@ -87,11 +87,17 @@ class SemanticSummaryForestTest {
         // 假设当前可见窗口包含第 4、5 轮（index 6..9），则 l0s[3] 和 l0s[4] 在窗口内：
         // l1Early(覆盖0,1) 完整在窗口外 -> 用 L1；l1Mid(覆盖2,3) 横跨窗口边界 -> 自动拆出窗口外的 l0s[2]！
         val activeIds = setOf("m-6", "m-7", "m-8", "m-9")
-        val plan = planTieredSummaryInjection(forest, messages, activeIds, tokenBudget = 2000)
+        val plan = planTieredSummaryInjection(
+            forest, messages, activeIds, tokenBudget = 2000,
+            identity = SemanticRpIdentity(characterName = "顾辰", userName = "林夏"),
+        )
         assertEquals(listOf(l1Early.id, l0s[2].id), plan.nodeIds)
         assertEquals(1, plan.l1Count)
         assertEquals(1, plan.l0Count)
         assertEquals(0, plan.droppedCount)
+        assertTrue(plan.prompt.contains("其中提到的「顾辰」就是你自己"))
+        assertTrue(plan.prompt.contains("「林夏」是眼前与你对话的人"))
+        assertFalse(plan.prompt.contains("[前情阶段") || plan.prompt.contains("[近期前情"))
         assertTrue(plan.prompt.indexOf("前两幕合并") < plan.prompt.indexOf("第3段较长剧情概要"))
 
         // 若存在手动压缩检查点（覆盖到 index 3，minEligiblePosition = 4），则更早的 l1Early 不再重复注入

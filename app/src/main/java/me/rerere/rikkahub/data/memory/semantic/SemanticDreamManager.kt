@@ -335,8 +335,10 @@ class SemanticDreamManager(
             positions = positions, includeIncomplete = range != null) ?: return null
         val window = plan.window
         val modelSettings = settingsStore.awaitLoaded()
-        val stream = modelSettings.assistants.find { it.id.toString() == assistantId }?.compressionMemoryStream
+        val assistantObj = modelSettings.assistants.find { it.id.toString() == assistantId }
             ?: error("助手已删除")
+        val stream = assistantObj.compressionMemoryStream
+        val rpIdentity = resolveSemanticRpIdentity(assistantObj, modelSettings)
         val modelId = config.dream.modelId ?: modelSettings.chatModelId
         val model = modelId?.let { modelSettings.findModelById(it) } ?: error("做梦模型已失效，请重新选择")
         val providerSetting = model.findProvider(modelSettings.providers)?.takeIf { it.enabled }
@@ -366,7 +368,8 @@ class SemanticDreamManager(
             }.take(2000)
             val recalled = if (!plan.stateOnly && query.isNotBlank()) {
                 val result = repository.recall(assistantId, conversationId, query, config)
-                jev.rerankRecall(assistantId, conversationId, query, window.context, config, result).hits.map { it.memory }
+                jev.rerankRecall(assistantId, conversationId, query, window.context, config, result,
+                    identity = rpIdentity).hits.map { it.memory }
             } else emptyList()
             val core = if (plan.stateOnly) emptyList() else repository.list(assistantId, conversationId)
                 .filter { it.isCore && it.status == "active" }.take(config.coreBudget)
@@ -385,8 +388,11 @@ class SemanticDreamManager(
                     renderSemanticStateForExtraction(it, references::stateId, checkNotNull(references.baseRevision)) + "\n"
             }.orEmpty()
             val transcript = renderDreamTranscript(window.evidence, snapshot.messages, references::evidenceId)
-            val input = if (plan.stateOnly) stateContext + transcript else
-                "[上一片衔接状态，仅用于理解]\n${window.nextCursor.continuity}\n[重叠原文，仅用于理解]\n${window.context}\n[相关旧记忆，仅用于比较]\n$oldContext\n" +
+            val identityHeader = rpIdentity.mappingBlock(includePersona = true, maxPersonaChars = 400)
+                .takeIf { it.isNotBlank() }?.let { "$it\n" }.orEmpty()
+            val input = if (plan.stateOnly) identityHeader + stateContext + transcript else
+                identityHeader +
+                    "[上一片衔接状态，仅用于理解]\n${window.nextCursor.continuity}\n[重叠原文，仅用于理解]\n${window.context}\n[相关旧记忆，仅用于比较]\n$oldContext\n" +
                     stateContext + transcript
             val params = TextGenerationParams(model = model, temperature = config.dream.temperature.toFloat(),
                 reasoningLevel = ReasoningLevel.valueOf(config.dream.reasoningLevel.uppercase()),
@@ -557,7 +563,9 @@ class SemanticDreamManager(
         val normalized = settings.normalized()
         if (!normalized.tieredSummaryEnabled) return 0
         val modelSettings = settingsStore.awaitLoaded()
-        val stream = modelSettings.assistants.find { it.id.toString() == assistantId }?.compressionMemoryStream ?: false
+        val assistantObj = modelSettings.assistants.find { it.id.toString() == assistantId }
+        val stream = assistantObj?.compressionMemoryStream ?: false
+        val rpIdentity = assistantObj?.let { resolveSemanticRpIdentity(it, modelSettings) } ?: SemanticRpIdentity()
         val modelId = normalized.tieredSummaryModelId ?: normalized.dream.modelId ?: modelSettings.chatModelId
         val model = modelId?.let { modelSettings.findModelById(it) } ?: return 0
         val providerSetting = model.findProvider(modelSettings.providers)?.takeIf { it.enabled }?.copyProvider() ?: return 0
@@ -575,7 +583,7 @@ class SemanticDreamManager(
                     keepRecentL0 = normalized.tieredSummaryKeepRecentL0,
                 )
                 if (batch.isEmpty()) return@repeat
-                val (systemPrompt, userBody) = buildTieredSummaryConsolidationMessages(targetLevel, batch)
+                val (systemPrompt, userBody) = buildTieredSummaryConsolidationMessages(targetLevel, batch, rpIdentity)
                 val params = TextGenerationParams(
                     model = model,
                     temperature = 0.1f,

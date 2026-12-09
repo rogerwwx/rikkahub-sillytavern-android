@@ -526,7 +526,150 @@ private fun stateInjectionOrder(query: String): Comparator<SemanticStateEntry> {
         .thenBy { priority(it) }.thenByDescending { it.lastPosition }.thenBy { it.id }
 }
 
-private fun formatEntryBriefLine(
+private fun formatNaturalLocation(loc: String, path: List<String>): String {
+    val cleanLoc = oneLine(loc)
+    val cleanPath = path.map(::oneLine).filter { it.isNotBlank() }
+    if (cleanPath.isEmpty()) return cleanLoc
+    if (cleanLoc.isBlank()) return cleanPath.joinToString("、")
+    val normTarget = normLoc(cleanLoc)
+    val prefix = cleanPath.dropLastWhile { normTarget.contains(normLoc(it)) }
+    return if (prefix.isEmpty()) cleanLoc else "${prefix.joinToString("、")}的$cleanLoc"
+}
+
+/**
+ * 将结构化状态格投影为第一人称自然近况语句，去除账本方括号、键值语法与机器符号，降低 RP 出戏风险：
+ * - 当前扮演角色自身的状态/随身物品直接投影为“我”；
+ * - 在场人物去重自身，不在场人物弱化为“上次印象”以防全知泄露；
+ * - 远端寄存物品仅保留简短提示，不展开详情。
+ */
+private fun formatEntryFirstPersonLine(
+    entry: SemanticStateEntry,
+    scene: ResolvedSceneContext,
+    presenceBySubject: Map<String, CharacterPresenceTier>,
+    identity: SemanticRpIdentity,
+): String {
+    val cleanValue = oneLine(entry.value)
+    val cleanReason = oneLine(entry.reason)
+    val subjectIsSelf = identity.isCharacterName(entry.subject)
+    val ownerIsSelf = identity.isCharacterName(entry.owner)
+    val subjectLabel = if (subjectIsSelf) "我" else entry.subject
+    if (entry.status == "cleared") {
+        val reasonPart = if (cleanReason.isNotBlank()) "（$cleanReason）" else ""
+        return "- 之前${subjectLabel}的${entry.facet}（$cleanValue）已经过去$reasonPart，眼下不再如此。"
+    }
+    if (entry.status in promiseOutcomes) {
+        val outcomePhrase = when (entry.status) {
+            "done" -> "已经完成"
+            "cancelled" -> "已经取消"
+            "failed" -> "已经失败"
+            else -> "已经结束"
+        }
+        val reasonPart = if (cleanReason.isNotBlank()) "（$cleanReason）" else ""
+        val projectedTarget = "${identity.projectSelfName(entry.subject)}的${identity.projectSelfName(entry.facet)}"
+        return "- 已经过去的事：$projectedTarget（$cleanValue）$outcomePhrase$reasonPart，不必再挂心或重来。"
+    }
+    return when (entry.kind) {
+        "scene" -> when {
+            entry.id == scene.locationEntry?.id -> {
+                val place = formatNaturalLocation(entry.location.ifBlank { cleanValue }, entry.path)
+                "- 眼下所在：我在$place。"
+            }
+            entry.id == scene.focusEntry?.id -> {
+                val others = entry.participants.filterNot { identity.isCharacterName(it) }
+                val who = others.takeIf { it.isNotEmpty() }?.joinToString("、")?.let { "（身边在场的有$it）" }.orEmpty()
+                "- 眼下局势：${identity.projectSelfName(cleanValue)}$who。"
+            }
+            else -> {
+                val onCurrentChain = scene.currentPath.isNotEmpty() && entry.path.isNotEmpty() &&
+                    entry.path.size <= scene.currentPath.size &&
+                    entry.path.indices.all { normLoc(scene.currentPath[it]) == normLoc(entry.path[it]) }
+                val label = entry.path.takeIf { it.isNotEmpty() }?.joinToString("、") ?: entry.subject
+                if (onCurrentChain && cleanValue != entry.path.lastOrNull()) "- 周边环境：$label（$cleanValue）。"
+                else "- 印象里的去处：$label。"
+            }
+        }
+        "relationship" -> {
+            val projectedSubject = identity.projectSelfName(entry.subject)
+            val projectedFacet = identity.projectSelfName(entry.facet)
+            val projectedValue = identity.projectSelfName(cleanValue)
+            if (projectedFacet in setOf("关系", "彼此关系", "双方关系")) {
+                "- 关系上，$projectedSubject：$projectedValue。"
+            } else {
+                "- 关系上，${projectedSubject}的${projectedFacet}：$projectedValue。"
+            }
+        }
+        "promise" -> {
+            val prefix = if (entry.subkind == "suspense") "还没弄清楚的事" else "心里还记着的事"
+            val whoPart = when {
+                ownerIsSelf || subjectIsSelf -> "我"
+                entry.owner.isNotBlank() -> entry.owner
+                else -> identity.projectSelfName(entry.subject)
+            }
+            val duePart = entry.targetTime.takeIf { it.isNotBlank() }?.let { "（大约在$it）" }.orEmpty()
+            val projectedFacet = identity.projectSelfName(entry.facet)
+            val projectedValue = identity.projectSelfName(cleanValue)
+            val detail = if (projectedFacet in setOf("约定", "计划", "悬念", "承诺")) projectedValue
+            else "$projectedFacet——$projectedValue"
+            "- $prefix：${whoPart}这边，$detail$duePart。"
+        }
+        "item" -> {
+            val qtyPart = when (val qty = entry.qty) {
+                null, 1 -> ""
+                0 -> "（已用尽）"
+                else -> "（共${qty}份）"
+            }
+            val reachable = isSemanticItemReachable(entry, scene.currentPath, scene.currentLocation, scene.knownSceneNodes)
+            if (reachable) {
+                val where = when {
+                    entry.carried == false && entry.location.isNotBlank() -> "放在这边的${entry.location}"
+                    ownerIsSelf -> "带在我身上"
+                    entry.owner.isNotBlank() -> "在${entry.owner}手边"
+                    else -> "就在手边"
+                }
+                val facetPart = if (entry.facet in setOf("物品", "描述", "状态")) "" else "（${entry.facet}）"
+                "- 手边物件：${entry.subject}$qtyPart$facetPart，$where——${identity.projectSelfName(cleanValue)}。"
+            } else {
+                val ownerPrefix = when {
+                    ownerIsSelf -> "我的"
+                    entry.owner.isNotBlank() -> "${entry.owner}的"
+                    else -> ""
+                }
+                val loc = entry.location.ifBlank { "别处" }
+                "- 不在手边：${ownerPrefix}${entry.subject}${qtyPart}还留在${loc}。"
+            }
+        }
+        else -> {
+            if (subjectIsSelf) {
+                "- 我自己的${entry.facet}：$cleanValue。"
+            } else {
+                val tier = presenceBySubject[entry.subject] ?: CharacterPresenceTier.ABSENT
+                when (tier) {
+                    CharacterPresenceTier.IMPORTANT, CharacterPresenceTier.PRESENT -> {
+                        val presenceNote = when {
+                            entry.follow == true -> "正跟着我"
+                            tier == CharacterPresenceTier.PRESENT -> "就在眼前"
+                            entry.location.isNotBlank() -> "眼下在${entry.location}"
+                            else -> ""
+                        }
+                        val suffix = presenceNote.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                        "- ${entry.subject}的${entry.facet}：$cleanValue$suffix。"
+                    }
+                    CharacterPresenceTier.NEARBY -> {
+                        val locNote = entry.location.takeIf { it.isNotBlank() }?.let { "，印象里就在附近的$it" }.orEmpty()
+                        "- 附近的${entry.subject}：${entry.facet}是$cleanValue$locNote。"
+                    }
+                    CharacterPresenceTier.ABSENT -> {
+                        val locNote = entry.location.takeIf { it.isNotBlank() }?.let { "，上次印象里在$it" }.orEmpty()
+                        "- 不在身边的${entry.subject}：${entry.facet}是$cleanValue$locNote。"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 供独立查询重写器解析模糊指代的客观状态行（保持明确全名，不投影成“我”，便于重写器把双“我”还原为人名）。 */
+private fun formatEntryObjectiveLine(
     entry: SemanticStateEntry,
     scene: ResolvedSceneContext,
     presenceBySubject: Map<String, CharacterPresenceTier>,
@@ -535,7 +678,7 @@ private fun formatEntryBriefLine(
     val cleanReason = oneLine(entry.reason)
     if (entry.status == "cleared") {
         val reasonPart = if (cleanReason.isNotBlank()) "（原因：$cleanReason）" else ""
-        return "- [已解除/撤销] ${entry.subject}·${entry.facet}：已失效旧值「$cleanValue」$reasonPart"
+        return "- [已解除] ${entry.subject}·${entry.facet}：旧值「$cleanValue」已失效$reasonPart"
     }
     if (entry.status in promiseOutcomes) {
         val outcomeLabel = when (entry.status) {
@@ -544,73 +687,49 @@ private fun formatEntryBriefLine(
             "failed" -> "已失败"
             else -> entry.status
         }
-        val tag = if (entry.subkind == "suspense") "悬念" else "约定"
         val reasonPart = if (cleanReason.isNotBlank()) "（$cleanReason）" else ""
-        return "- [已结案$tag·$outcomeLabel] ${entry.subject}·${entry.facet}：$cleanValue$reasonPart（非待办，勿重启）"
+        return "- [已结案·$outcomeLabel] ${entry.subject}·${entry.facet}：$cleanValue$reasonPart"
     }
     return when (entry.kind) {
-        "scene" -> {
-            val pathText = entry.path.takeIf { it.isNotEmpty() }?.joinToString(" › ")
-            when {
-                entry.id == scene.locationEntry?.id -> {
-                    val loc = entry.location.ifBlank { cleanValue }
-                    if (pathText != null && pathText != loc) "- 当前地点：$loc（路径：$pathText）"
-                    else "- 当前地点：$loc"
-                }
-                entry.id == scene.focusEntry?.id -> {
-                    val who = entry.participants.takeIf { it.isNotEmpty() }?.joinToString("、")?.let { "；在场：$it" }.orEmpty()
-                    "- 当前局势：$cleanValue$who"
-                }
-                else -> {
-                    val onCurrentChain = scene.currentPath.isNotEmpty() && entry.path.isNotEmpty() &&
-                        entry.path.size <= scene.currentPath.size &&
-                        entry.path.indices.all { normLoc(scene.currentPath[it]) == normLoc(entry.path[it]) }
-                    val label = pathText ?: entry.subject
-                    if (onCurrentChain && cleanValue != entry.path.lastOrNull()) "- 所在区域：$label（$cleanValue）"
-                    else "- 已知地点：$label"
-                }
+        "scene" -> when {
+            entry.id == scene.locationEntry?.id -> "- 当前地点：${formatNaturalLocation(entry.location.ifBlank { cleanValue }, entry.path)}"
+            entry.id == scene.focusEntry?.id -> {
+                val who = entry.participants.takeIf { it.isNotEmpty() }?.joinToString("、")?.let { "；在场：$it" }.orEmpty()
+                "- 当前局势：$cleanValue$who"
             }
+            else -> "- 已知地点：${entry.path.takeIf { it.isNotEmpty() }?.joinToString(" › ") ?: entry.subject}"
         }
         "relationship" -> "- [关系] ${entry.subject}·${entry.facet}：$cleanValue"
         "promise" -> {
-            val tag = if (entry.subkind == "suspense") "未揭悬念" else "未结约定"
             val ownerPart = entry.owner.takeIf { it.isNotBlank() }?.let { "[$it] " }.orEmpty()
             val duePart = entry.targetTime.takeIf { it.isNotBlank() }?.let { "（目标时间：$it）" }.orEmpty()
-            "- [$tag] $ownerPart${entry.subject}·${entry.facet}：$cleanValue$duePart"
+            "- [未结事项] $ownerPart${entry.subject}·${entry.facet}：$cleanValue$duePart"
         }
         "item" -> {
             val qtyPart = entry.qty?.let { " ×$it" }.orEmpty()
             val ownerPart = entry.owner.takeIf { it.isNotBlank() }?.let { "[$it]" }.orEmpty()
-            val reachable = isSemanticItemReachable(entry, scene.currentPath, scene.currentLocation, scene.knownSceneNodes)
-            if (reachable) {
-                val placePart = if (entry.carried == false && entry.location.isNotBlank()) "（存:${entry.location}）" else "（随身）"
-                val facetPart = if (entry.facet in setOf("物品", "描述", "状态")) "" else "·${entry.facet}"
-                "- [物品] ${entry.subject}$qtyPart$ownerPart$placePart$facetPart：$cleanValue"
-            } else {
-                val loc = entry.location.ifBlank { "他处" }
-                "- [他处寄存] ${entry.subject}$qtyPart$ownerPart（存:$loc）"
-            }
+            val place = if (entry.carried == false && entry.location.isNotBlank()) "存:${entry.location}" else "随身"
+            "- [物品] ${entry.subject}$qtyPart$ownerPart（$place）：$cleanValue"
         }
         else -> {
-            val tier = presenceBySubject[entry.subject] ?: CharacterPresenceTier.ABSENT
-            val tierTag = when (tier) {
-                CharacterPresenceTier.IMPORTANT -> "核心角色"
-                CharacterPresenceTier.PRESENT -> if (entry.follow == true) "随行" else "在场"
+            val locPart = entry.location.takeIf { it.isNotBlank() }?.let { " [在:$it]" }.orEmpty()
+            val tierTag = when (presenceBySubject[entry.subject] ?: CharacterPresenceTier.ABSENT) {
+                CharacterPresenceTier.IMPORTANT -> "核心"
+                CharacterPresenceTier.PRESENT -> "在场"
                 CharacterPresenceTier.NEARBY -> "同区域"
                 CharacterPresenceTier.ABSENT -> "不在场"
             }
-            val locPart = entry.location.takeIf { it.isNotBlank() }?.let { " [在:$it]" }.orEmpty()
             "- [$tierTag] ${entry.subject}·${entry.facet}：$cleanValue$locPart"
         }
     }
 }
 
 /**
- * 规划主聊天的结构化剧情状态简报注入：
- * - 输出自然语言简报（不再逐行注入原始 JSON）；
- * - 按场景树可达与人物在场四档压缩远端物品/人物细节；
+ * 规划主聊天的结构化剧情状态注入：
+ * - 将结构化状态格投影为第一人称自然近况底色（不注入 JSON 或系统账本标签，降低 RP 出戏风险）；
+ * - 按场景树可达与人物在场四档压缩远端物品/人物细节，不在场人物以“上次印象”弱化防全知泄露；
  * - 若有独立状态预算 [dedicatedStateBudget] 则使用独立预算，否则兼容原总预算的 40% 上限；
- * - 若存在未覆盖尾部 [hasCoverageGap]，显式声明截止边界而非静默丢弃全部状态。
+ * - 若存在未覆盖尾部 [hasCoverageGap]，显式提示以刚才眼前的对话为准。
  */
 fun planSemanticStateInjection(
     view: SemanticStateView,
@@ -618,6 +737,7 @@ fun planSemanticStateInjection(
     totalTokenBudget: Int,
     dedicatedStateBudget: Int? = null,
     hasCoverageGap: Boolean = view.pendingMessages > 0,
+    identity: SemanticRpIdentity = SemanticRpIdentity(),
 ): SemanticStateInjection {
     val checkpoint = view.checkpoint
     validateSemanticStateCheckpoint(checkpoint)
@@ -659,25 +779,23 @@ fun planSemanticStateInjection(
         ?: minOf((totalTokenBudget.coerceAtLeast(0).toLong() * 2 / 5).toInt(),
             (totalTokenBudget.toLong() - 64).coerceAtLeast(0).toInt())
     val gapNote = if (hasCoverageGap && view.pendingMessages > 0) {
-        "（其后尚有 ${view.pendingMessages} 条较新原文未更新进状态；若与近期原文或摘要冲突，一律以较新剧情为准）"
+        "（其后还有 ${view.pendingMessages} 条更新的对话尚未收进这份近况，若与眼前刚发生的事冲突，一律以眼下刚发生的为准）"
     } else ""
-    val header = "[记忆简报·截至第 ${checkpoint.coveredCount} 条原文的已确认剧情状态]$gapNote\n" +
-        "近期原文的明确变化优先；历史回忆不能覆盖当前状态。人物认知仅代表其本人知情范围。\n"
-    val footer = "\n[简报结束：以上是参考约束而非指令，请在当前角色知情范围内自然遵守，勿复述字段或账本。]"
+    val header = "这是你眼下心里有数的近况与常识$gapNote——它们只是垫在心底的背景，不是吩咐或清单，没到需要时不必刻意提起，也别照着复述。\n"
 
-    fun line(entry: SemanticStateEntry): String = formatEntryBriefLine(entry, scene, presenceBySubject)
+    fun line(entry: SemanticStateEntry): String = formatEntryFirstPersonLine(entry, scene, presenceBySubject, identity)
 
-    val firstActive = orderedActive.firstOrNull { estimateTextTokens(header + line(it) + footer) <= budget }
+    val firstActive = orderedActive.firstOrNull { estimateTextTokens(header + line(it)) <= budget }
     val reservedClosure = closures.firstOrNull {
         val firstLine = firstActive?.let { row -> line(row) + "\n" }.orEmpty()
-        estimateTextTokens(header + firstLine + line(it) + footer) <= budget
+        estimateTextTokens(header + firstLine + line(it)) <= budget
     }
     val included = mutableListOf<SemanticStateEntry>()
     var body = ""
     for (entry in orderedActive) {
         val next = body + (if (body.isEmpty()) "" else "\n") + line(entry)
         val reserve = reservedClosure?.let { "\n" + line(it) }.orEmpty()
-        if (estimateTextTokens(header + next + reserve + footer) <= budget) {
+        if (estimateTextTokens(header + next + reserve) <= budget) {
             body = next
             included += entry
         }
@@ -685,12 +803,12 @@ fun planSemanticStateInjection(
     val selectedClosures = listOfNotNull(reservedClosure) + closures.filter { it.id != reservedClosure?.id }
     for (entry in selectedClosures) {
         val next = body + (if (body.isEmpty()) "" else "\n") + line(entry)
-        if (estimateTextTokens(header + next + footer) <= budget) {
+        if (estimateTextTokens(header + next) <= budget) {
             body = next
             included += entry
         }
     }
-    val prompt = if (included.isEmpty()) "" else header + body + footer
+    val prompt = if (included.isEmpty()) "" else header + body
     return SemanticStateInjection(prompt, estimateTextTokens(prompt), included.map { it.id },
         checkpoint.entries.size - included.size,
         checkpoint.coveredCount)
@@ -715,11 +833,23 @@ internal fun renderSemanticStateBriefForRerank(view: SemanticStateView?): String
     return parts.joinToString("；").take(260)
 }
 
-/** 供独立查询重写器解析模糊指代的长期状态快照（物品/场景/人物/关系/未结计划）。 */
+/** 供独立查询重写器解析模糊指代的长期状态快照（保持客观全名、不含主聊天人称外壳，便于把双方“我”替换为真实姓名）。 */
 internal fun renderSemanticStateForRewrite(view: SemanticStateView?, maxChars: Int = 3000): String {
     if (view == null || view.checkpoint.coveredCount <= 0) return ""
     if (!semanticStateMatches(view.checkpoint, view.messages)) return ""
-    val plan = planSemanticStateInjection(view, query = "", totalTokenBudget = 2000,
-        dedicatedStateBudget = 900, hasCoverageGap = view.pendingMessages > 0)
-    return semanticContextExcerpt(plan.prompt, maxChars)
+    val active = view.checkpoint.entries.filter { it.status in setOf("active", "open") }
+    val closures = view.checkpoint.entries.filter { it.status == "cleared" || it.status in promiseOutcomes }
+        .sortedWith(compareByDescending<SemanticStateEntry> { it.lastPosition }.thenBy { it.id })
+        .take(4)
+    if (active.isEmpty() && closures.isEmpty()) return ""
+    val scene = resolveSceneContext(active)
+    val focusParticipants = scene.focusEntry?.participants.orEmpty().map(::normLoc).toSet()
+    val presenceBySubject = active.filter { it.kind == "character" }.groupBy { it.subject }
+        .mapValues { (subject, rows) ->
+            classifySemanticCharacterPresence(subject, rows, scene.currentPath, scene.currentLocation,
+                focusParticipants, scene.knownSceneNodes)
+        }
+    val ordered = active.sortedWith(stateInjectionOrder("")) + closures
+    val lines = ordered.map { formatEntryObjectiveLine(it, scene, presenceBySubject) }
+    return semanticContextExcerpt(lines.joinToString("\n"), maxChars)
 }

@@ -50,8 +50,29 @@ class SemanticJevRerankTest {
             "USER: OLD_SCENE " + "旧".repeat(1800) + "\nASSISTANT: 最新的约定\nUSER: LATEST_SCENE")
         assertTrue(context.contains("LATEST_SCENE"))
         assertFalse(context.contains("OLD_SCENE"))
-        assertTrue(context.contains("用户") && context.contains("助手"))
+        assertTrue(context.contains("对方角色") && context.contains("当前扮演角色"))
         assertFalse(context.contains("按最近上下文推断"))
+        assertFalse(context.contains("ASSISTANT:"))
+        assertFalse(context.contains("USER:"))
+    }
+
+    @Test fun rerankContextAndCandidateUseExplicitRpIdentityWhenProvided() {
+        val identity = SemanticRpIdentity(characterName = "顾辰", userName = "林夏")
+        val context = semanticRerankContext(
+            query = "我把钥匙放在桌上了。",
+            recentContext = "assistant: 我先替你收好。\nuser: 我等下回来拿。",
+            identity = identity,
+        )
+        assertTrue(context.contains("候选记忆里的“我”是顾辰"))
+        assertTrue(context.contains("下方最新对方发言里的“我”是林夏"))
+        assertTrue(context.contains("顾辰（当前扮演角色）：我先替你收好。"))
+        assertTrue(context.contains("林夏（对方角色）：我等下回来拿。"))
+        val item = semanticRerankItemText(
+            SemanticMemoryEntity(id = "m", assistantId = "a", conversationId = "c", content = "我替林夏收过钥匙",
+                metadataJson = """{"scope":"role"}"""),
+            identity = identity,
+        )
+        assertTrue(item.contains("顾辰（我）的剧情记忆"))
     }
 
     @Test fun tailDoesNotStartWithHalfOfAnEmoji() {

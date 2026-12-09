@@ -18,7 +18,7 @@ class SemanticSourceRecallIntegrationTest {
     private val source = UIMessage.user("见面时间是周五下午三点。")
     private val excerpt = SemanticSourceExcerpt("conversation", "node", source.id.toString(), "hash",
         "user", 0, source.toText().length, source.toText(), listOf(memory.id))
-    private val line = "[memory-1 / unknown / v1] 约定在周五见面"
+    private val line = "- 约定在周五见面"
     private val plan = SemanticSourceRecallPlan(result,
         "$line\n${semanticSourceExcerptBlock(excerpt)}", listOf(excerpt), mapOf(memory.id to line),
         mapOf("source_expanded" to 1, "injection_budget" to 0), 120)

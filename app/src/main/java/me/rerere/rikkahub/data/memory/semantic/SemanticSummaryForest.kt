@@ -319,16 +319,20 @@ fun planSummaryConsolidationBatch(
 }
 
 internal const val TIERED_SUMMARY_HEADER =
-    "以下是已滚出当前对话窗口的较早剧情分级摘要（按时间从早到晚排列；具体人物状态、持有物品与约定以最新剧情状态简报和近期原文为准，不把较早阶段当成当前刚发生）："
+    "以下是你更早之前经历过的往事脉络，按时间从早到晚排开；这些都是已经过去的前情，眼下的近况、物品和约定仍以刚才发生的为准，别把早先的事当成眼下刚发生："
+
+internal fun tieredSummaryHeader(identity: SemanticRpIdentity = SemanticRpIdentity()): String {
+    val selfRef = identity.characterName.takeIf { it.isNotBlank() }?.let { "其中提到的「$it」就是你自己（“我”）" }
+    val userRef = identity.userName.takeIf { it.isNotBlank() }?.let { "「$it」是眼前与你对话的人" }
+    val whoNote = listOfNotNull(selfRef, userRef).joinToString("，").takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+    return if (whoNote.isEmpty()) TIERED_SUMMARY_HEADER
+    else "以下是你更早之前经历过的往事脉络$whoNote，按时间从早到晚排开；这些都是已经过去的前情，眼下的近况、物品和约定仍以刚才发生的为准，别把早先的事当成眼下刚发生："
+}
 
 private fun formatTieredSummaryLine(node: SemanticSummaryNode): String {
-    val tierTag = when (node.level) {
-        2 -> "阶段总览"
-        1 -> "前情阶段"
-        else -> "近期前情"
-    }
-    val timePart = node.timeLabel.trim().takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
-    return "- [$tierTag$timePart] ${normalizeSummaryParagraph(node.text)}"
+    val time = node.timeLabel.trim()
+    val body = normalizeSummaryParagraph(node.text)
+    return if (time.isNotBlank()) "- $time：$body" else "- $body"
 }
 
 /**
@@ -343,6 +347,7 @@ fun planTieredSummaryInjection(
     activeWindowMessageIds: Set<String>,
     tokenBudget: Int,
     minEligiblePosition: Int = 0,
+    identity: SemanticRpIdentity = SemanticRpIdentity(),
 ): SemanticSummaryInjection {
     if (nodes.isEmpty() || messages.isEmpty() || tokenBudget <= 0) {
         return SemanticSummaryInjection("", 0, emptyList(), 0, 0, 0, 0)
@@ -359,7 +364,8 @@ fun planTieredSummaryInjection(
     if (selected.isEmpty()) {
         return SemanticSummaryInjection("", 0, emptyList(), 0, 0, 0, 0)
     }
-    val headerTokens = estimateTextTokens(TIERED_SUMMARY_HEADER)
+    val header = tieredSummaryHeader(identity)
+    val headerTokens = estimateTextTokens(header)
     if (headerTokens >= tokenBudget) {
         return SemanticSummaryInjection("", 0, emptyList(), 0, 0, 0, selected.size)
     }
@@ -378,7 +384,7 @@ fun planTieredSummaryInjection(
     }
     val kept = keptReversed.asReversed()
     val prompt = buildString {
-        appendLine(TIERED_SUMMARY_HEADER)
+        appendLine(header)
         kept.forEach { appendLine(formatTieredSummaryLine(it)) }
     }.trimEnd()
     return SemanticSummaryInjection(
@@ -441,9 +447,15 @@ fun parseTieredSummaryResponse(rawText: String): SemanticSummaryDraft {
 fun buildTieredSummaryConsolidationMessages(
     targetLevel: Int,
     children: List<SemanticSummaryNode>,
+    identity: SemanticRpIdentity = SemanticRpIdentity(),
 ): Pair<String, String> {
     val systemPrompt = if (targetLevel == 1) L1_CONSOLIDATION_SYSTEM else L2_CONSOLIDATION_SYSTEM
+    val mapping = identity.mappingBlock(includePersona = false)
     val body = buildString {
+        if (mapping.isNotBlank()) {
+            appendLine(mapping)
+            appendLine()
+        }
         appendLine("以下为按时间先后排列的 ${children.size} 段 L${targetLevel - 1} 剧情摘要，请融合压缩为 1 段 L$targetLevel 摘要：")
         children.forEachIndexed { idx, node ->
             val timeTag = node.timeLabel.trim().takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()

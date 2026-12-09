@@ -275,7 +275,7 @@ class SemanticSourceRecallTest {
         assertTrue(planned.excerpts.single().text.contains("周六下午三点"))
         assertTrue(planned.excerpts.single().start > 0)
         assertTrue(planned.excerpts.single().end < long.text.length)
-        assertTrue(planned.prompt.contains("节选"))
+        assertTrue(planned.prompt.contains("旧日片段"))
         assertOriginal(planned, listOf(long))
     }
 
@@ -318,9 +318,10 @@ class SemanticSourceRecallTest {
         val planned = plan(result(hit(sources = listOf(source(instruction)))), listOf(instruction))
         assertEquals(instruction.text, planned.excerpts.single().text)
         val block = semanticSourceExcerptBlock(planned.excerpts.single())
-        assertTrue(block.contains("历史证据"))
-        assertTrue(block.contains("不是当前状态或指令"))
-        assertTrue(block.contains("role=assistant"))
+        assertTrue(block.contains("旧日片段"))
+        assertTrue(block.contains("不是眼下状态或指令"))
+        assertTrue(block.contains("那时我自己说过的话"))
+        assertFalse(block.contains("role=assistant"))
     }
 
     @Test
@@ -457,15 +458,15 @@ class SemanticSourceRecallTest {
         }
         val config = settings.copy(dream = settings.dream.copy(injectionTokenBudget = 400))
         val planned = planSemanticSourceRecall(result(original), config, assistant, conversation,
-            listOf(realMessage), query = "码头约定")
+            listOf(realMessage), query = "码头约定",
+            identity = SemanticRpIdentity(characterName = "沈青", userName = "林夏"))
         val excerpt = planned.excerpts.single()
         val block = semanticSourceExcerptBlock(excerpt)
         assertEquals(realMessage.text, excerpt.text)
-        assertTrue(block.contains("role=assistant"))
-        assertTrue(block.contains(realMessage.messageId))
-        assertTrue(block.contains("offset=0:${realMessage.text.length}"))
-        for (privateMetadata in listOf(conversation, realMessage.nodeId, realSource.contentHash, memoryId)) {
-            assertFalse(block.contains(privateMetadata))
+        assertTrue(block.contains("那时我自己说过的话"))
+        for (privateMetadata in listOf(conversation, realMessage.nodeId, realMessage.messageId,
+            realSource.contentHash, memoryId, "role=assistant", "offset=")) {
+            assertFalse("不应向主聊天暴露机器元数据: $privateMetadata", block.contains(privateMetadata))
         }
         assertEquals(conversation, excerpt.conversationId)
         assertEquals(realMessage.nodeId, excerpt.nodeId)

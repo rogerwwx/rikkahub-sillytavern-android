@@ -55,28 +55,38 @@ class SemanticQueryPlanningTest {
         assertEquals("invalid", parseSemanticQueryPlan("这里没有任何有效格式").status)
     }
 
-    @Test fun `独立重写消息只放首条system并按角色保留近期多轮对话`() {
+    @Test fun `独立重写消息单system加单user剧本并明确标出双我角色身份`() {
+        val identity = SemanticRpIdentity(
+            characterName = "顾辰",
+            userName = "林夏",
+            userPersonaDescription = "城西药铺学徒",
+        )
         val messages = buildSemanticQueryRewriteMessages(
             SemanticQueryRewriteContext(
                 turns = listOf(
-                    SemanticRewriteTurn("user", "我们明天去码头吧。"),
+                    SemanticRewriteTurn("user", "我明天去码头吧，你别忘带东西。"),
                     SemanticRewriteTurn("assistant", "好，我把钥匙带着。"),
-                    SemanticRewriteTurn("user", "把它还给他。"),
+                    SemanticRewriteTurn("user", "我一会儿把它还给他。"),
                 ),
                 historySummary = "上周两人曾在城西码头立下约定。",
-                stateSnapshot = "- [物品] 银钥匙 ×1[林夏]（随身）：顾辰所借",
+                stateSnapshot = "- [物品] 银钥匙 ×1[顾辰]（随身）：林夏所托",
+                identity = identity,
             ),
             systemPrompt = QUERY_REWRITE_SYSTEM,
             tailPrompt = QUERY_REWRITE_TAIL,
         )
-        assertEquals(MessageRole.SYSTEM, messages.first().role)
-        assertTrue(messages.drop(1).none { it.role == MessageRole.SYSTEM })
-        assertTrue(messages.first().toText().contains("城西码头"))
-        assertTrue(messages.first().toText().contains("银钥匙"))
+        assertEquals(2, messages.size)
+        assertEquals(MessageRole.SYSTEM, messages[0].role)
         assertEquals(MessageRole.USER, messages[1].role)
-        assertEquals(MessageRole.ASSISTANT, messages[2].role)
-        assertEquals(MessageRole.USER, messages[3].role)
-        assertEquals(MessageRole.USER, messages.last().role)
+        val systemText = messages[0].toText()
+        val userText = messages[1].toText()
+        assertTrue(systemText.contains("城西码头"))
+        assertTrue(systemText.contains("银钥匙"))
+        assertTrue(systemText.contains("顾辰") && systemText.contains("林夏") && systemText.contains("城西药铺学徒"))
+        assertTrue(systemText.contains("替换成明确的角色名字"))
+        assertTrue(userText.contains("林夏（对方角色）：我明天去码头吧"))
+        assertTrue(userText.contains("顾辰（当前扮演角色）：好，我把钥匙带着。"))
+        assertTrue(userText.contains("明确角色名字"))
     }
 
     @Test fun `候选按原二新一轮转且扩展间公平并保留原序`() {

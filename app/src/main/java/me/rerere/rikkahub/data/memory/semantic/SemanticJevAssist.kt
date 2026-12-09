@@ -36,6 +36,7 @@ class SemanticJevAssist(
         result: SemanticRecallResult,
         rewrittenIntent: String = "",
         stateBrief: String = "",
+        identity: SemanticRpIdentity = SemanticRpIdentity(),
     ): SemanticRecallResult {
         val config = settings.dream.normalized()
         if (!config.jevEnabled || !config.jevRecall) return result
@@ -53,10 +54,12 @@ class SemanticJevAssist(
         // position 只是池内请求序号（r<ID>）；诊断里的融合排名单独取自真实 candidates 顺序。
         val plannedIds = result.plannedCandidateIds.toSet()
         val items = pool.mapIndexed { index, hit ->
-            RerankItem(hit, index, fusionRankById[hit.memory.id], hit.memory.id in plannedIds)
+            RerankItem(hit, index, fusionRankById[hit.memory.id], hit.memory.id in plannedIds, identity)
         }
         val cleanIntent = rewrittenIntent.trim()
-        val jevContext = semanticRerankContext(query, recentContext, stateBrief = stateBrief, rewrittenIntent = cleanIntent)
+        val jevContext = semanticRerankContext(
+            query, recentContext, stateBrief = stateBrief, rewrittenIntent = cleanIntent, identity = identity,
+        )
         val httpQuery = if (cleanIntent.isNotBlank()) cleanIntent else jevContext
         val state = JevPrompts.memoryRerankState(jevContext)
         val dedicated = config.rerankModelId != null
@@ -310,8 +313,14 @@ private fun safeError(error: Exception) = when (error) {
  * 一条待重排候选：池内请求序号 [position]（r<ID> 与稳定排序用）、真实融合排名 [fusionRank]
  * （取自 result.candidates 的顺序，池外核心为 null）、序列化后的 item 文本与独立问题。
  */
-private class RerankItem(val hit: SemanticRecallHit, val position: Int, val fusionRank: Int?, val planned: Boolean) {
-    val text: String = semanticRerankItemText(hit.memory)
+private class RerankItem(
+    val hit: SemanticRecallHit,
+    val position: Int,
+    val fusionRank: Int?,
+    val planned: Boolean,
+    identity: SemanticRpIdentity = SemanticRpIdentity(),
+) {
+    val text: String = semanticRerankItemText(hit.memory, identity)
     val question: JevQuestion = JevPrompts.memoryRerank(text)
     var score: Double? = null
 }
@@ -339,29 +348,42 @@ private fun planRerankBatches(state: JsonElement, items: List<RerankItem>,
 
 /**
  * 剧情检索上下文；长当前消息保留首尾（避免末尾换题丢失），资料不当作新的用户消息。
+ * 显式声明双方第一人称“我”的归属，并将原始 user:/assistant: 标签映射为真实角色称呼。
  */
 internal fun semanticRerankContext(
     query: String,
     recentContext: String,
     stateBrief: String = "",
     rewrittenIntent: String = "",
+    identity: SemanticRpIdentity = SemanticRpIdentity(),
 ): String {
     val trimmed = recentContext.trim()
     var offset = (trimmed.length - JEV_RERANK_RECENT_CHARS).coerceAtLeast(0)
     // 不从 UTF-16 代理对中间开始；截取后的首行可能缺角色标签，角色从完整输入读取。
     if (offset > 0 && trimmed[offset].isLowSurrogate() && trimmed[offset - 1].isHighSurrogate()) offset++
-    val recent = trimmed.substring(offset)
+    val rawRecent = trimmed.substring(offset)
+    val userSpeaker = if (identity.userName.isNotBlank()) "${identity.userName}（对方角色）" else "对方角色"
+    val assistantSpeaker = if (identity.characterName.isNotBlank()) "${identity.characterName}（当前扮演角色）" else "当前扮演角色"
+    val speakerLabels = mapOf("user" to userSpeaker, "assistant" to assistantSpeaker, "system" to "系统")
     val speakers = trimmed.lineSequence()
         .map { line -> line.substringBefore(':', "").trim() }
-        .mapNotNull { RERANK_SPEAKERS[it.lowercase(Locale.ROOT)] }
+        .mapNotNull { speakerLabels[it.lowercase(Locale.ROOT)] }
         .distinct().take(4).toList()
+    val recent = rawRecent.lineSequence().joinToString("\n") { line ->
+        val colon = line.indexOf(':')
+        if (colon > 0) {
+            val mapped = speakerLabels[line.substring(0, colon).trim().lowercase(Locale.ROOT)]
+            if (mapped != null) "$mapped：${line.substring(colon + 1).trimStart()}" else line
+        } else line
+    }
     val currentScene = semanticContextExcerpt(query.trim(), JEV_RERANK_QUERY_CHARS)
     val intent = rewrittenIntent.trim()
     val state = stateBrief.trim()
     return buildString {
         appendLine("检索上下文（召回重排用，不是本轮用户消息）")
+        appendLine("视角说明：候选记忆里的“我”是${identity.characterDisplay}（当前扮演角色）；下方最新对方发言里的“我”是${identity.userDisplay}。")
         if (intent.isNotBlank()) appendLine("当前场景意图：$intent")
-        appendLine("当前场景：$currentScene")
+        appendLine("当前对方发言（${identity.userDisplay}）：$currentScene")
         if (state.isNotBlank()) appendLine("当前已确认场景状态：$state")
         appendLine("参与人物：${speakers.ifEmpty { listOf("按最近上下文推断") }.joinToString("、")}")
         append("最近上下文：\n").append(recent)
@@ -371,11 +393,19 @@ internal fun semanticRerankContext(
 /**
  * 只提供人物归属和完整正文；存储时间、重要度和访问量不代表本轮剧情相关性。
  */
-internal fun semanticRerankItemText(memory: SemanticMemoryEntity): String {
+internal fun semanticRerankItemText(
+    memory: SemanticMemoryEntity,
+    identity: SemanticRpIdentity = SemanticRpIdentity(),
+): String {
     val metadata = runCatching { Json.parseToJsonElement(memory.metadataJson) as? JsonObject }.getOrNull()
     val scope = (metadata?.get("scope") as? JsonPrimitive)?.contentOrNull ?: "user"
+    val scopeLabel = when (scope) {
+        "user" -> if (identity.userName.isNotBlank()) "关于${identity.userName}的记忆（对方相关）" else "对方相关记忆（通用事实）"
+        "role" -> if (identity.characterName.isNotBlank()) "${identity.characterName}（我）的剧情记忆" else "角色专属剧情记忆"
+        else -> scope
+    }
     return buildString {
-        appendLine("[人物] ${RERANK_SCOPES[scope] ?: scope}")
+        appendLine("[归属] $scopeLabel")
         append("[内容] ").append(memory.content)
     }
 }
@@ -394,5 +424,3 @@ private fun scoreDistribution(scores: List<Double>, discrete: Boolean = true): J
 
 private const val JEV_RERANK_QUERY_CHARS = 600
 private const val JEV_RERANK_RECENT_CHARS = 1300
-private val RERANK_SPEAKERS = mapOf("user" to "用户", "assistant" to "助手", "system" to "系统")
-private val RERANK_SCOPES = mapOf("user" to "用户（通用事实）", "role" to "角色（角色专属）")
